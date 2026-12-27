@@ -1,7 +1,7 @@
 import type { Express } from "express";
 import { createServer, type Server } from "http";
 import { setupAuth, requireAuth } from "./auth";
-import { storage } from "./storage";
+import { storage, OrderValidationError } from "./storage";
 import { insertEventSchema } from "@shared/schema";
 import { insertProductFeedbackSchema } from "@shared/schema";
 import { insertCouponSchema } from "@shared/schema";
@@ -15,6 +15,17 @@ import { sendDispatchEmail } from "./dispatch-email";
 export async function registerRoutes(app: Express): Promise<Server> {
 
   setupAuth(app);
+
+  // Customers who leave PayHere without paying or cancelling would otherwise hold stock forever.
+  const releaseAbandonedPayments = async () => {
+    try {
+      const expired = await storage.expireStalePayhereOrders(config.payhere.pendingOrderTtlMinutes);
+      if (expired > 0) console.log(`Released ${expired} unpaid PayHere order(s)`);
+    } catch (error) {
+      console.error("Failed to release unpaid PayHere orders:", error);
+    }
+  };
+  setInterval(releaseAbandonedPayments, 5 * 60 * 1000).unref();
 
   // Events
   app.get("/api/events", async (_req, res) => {
@@ -486,14 +497,22 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.post("/api/orders", async (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
+      const { fullName, phone, items, couponCode } = req.body;
       const order = await storage.createOrder({
-        ...req.body,
+        fullName,
+        phone,
+        items,
+        couponCode,
         user_id: req.user.id,
+        paymentMethod: "cod",
       });
       res.status(201).json(order);
     } catch (error) {
+      if (error instanceof OrderValidationError) {
+        return res.status(400).json({ message: error.message });
+      }
       console.error("COD order creation error:", error);
-      res.status(500).json({ error: "Failed to create order" });
+      res.status(500).json({ message: "Failed to create order" });
     }
   });
 
@@ -504,13 +523,15 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(401).json({ error: "User not authenticated" });
       }
 
-      const { fullName, email, phone, total, items } = req.body;
+      const { fullName, email, phone, items, couponCode } = req.body;
 
-      // Create order in your database first
+      // Create order in your database first. The total comes from the database, not the request.
       const order = await storage.createOrder({
-        ...req.body,
+        fullName,
+        phone,
+        items,
+        couponCode,
         user_id: req.user.id,
-        status: "pending",
         paymentMethod: "payhere"
       });
 
@@ -518,7 +539,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const merchantSecret = config.payhere.merchantSecret;
       const currency = "LKR";
       const orderId = order.id.toString();
-      const amountFormatted = (total / 100).toFixed(2);
+      const amountFormatted = (order.total / 100).toFixed(2);
+      const orderLines = await storage.getOrder(order.id);
+      const itemNames = (orderLines[0] as any)?.items
+        ?.map((item: any) => item.product?.name)
+        .filter(Boolean)
+        .join(", ");
 
       const hash = crypto
         .createHash("md5")
@@ -541,7 +567,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         cancel_url: `https://tapgrabnow.com/payment/cancel/${orderId}`,
         notify_url: `https://tapgrabnow.com/api/payhere/notify`,
         order_id: orderId,
-        items: Array.isArray(items) ? items.map((item: any) => item.name).join(", ") : "Events",
+        items: itemNames || "Events",
         amount: amountFormatted,
         currency: currency,
         first_name: fullName.split(" ")[0],
@@ -554,35 +580,39 @@ export async function registerRoutes(app: Express): Promise<Server> {
         hash: hash,
       };
 
-      res.json(payhereData);
+      res.json({ checkoutUrl: config.payhere.checkoutUrl, fields: payhereData });
     } catch (error) {
+      if (error instanceof OrderValidationError) {
+        return res.status(400).json({ message: error.message });
+      }
       console.error("PayHere checkout error:", error);
-      res.status(500).json({ error: "Failed to initiate PayHere payment" });
+      res.status(500).json({ message: "Failed to initiate PayHere payment" });
     }
   });
 
-  app.post("/payment/cancel/:order_id", async (req, res) => {
+  // PayHere sends the customer here when they cancel. Only the order's owner (or an admin) can
+  // cancel it, only an unpaid PayHere order changes, and the page always gets the current order back.
+  app.post("/payment/cancel/:order_id", requireAuth, async (req, res) => {
     try {
       const orderId = parseInt(req.params.order_id);
       if (isNaN(orderId)) {
         return res.status(400).json({ error: "Invalid order ID" });
       }
 
-      // Cancel the order and restore inventory
-      const cancelledOrder = await storage.cancelOrder(orderId);
-      if(cancelledOrder == "Order cannot be cancelled") {
-        console.log("Order cannot be cancelled");
-      }
-      if (!cancelledOrder) {
+      const order = await storage.getOrder(orderId);
+      if (!order || order.length === 0) {
         return res.status(404).json({ error: "Order not found" });
       }
+      if (order[0].user_id !== req.user!.id && req.user!.role !== "admin") {
+        return res.status(403).json({ error: "Forbidden" });
+      }
 
-       const order = await storage.getOrder(orderId);
-       if (!order || order.length === 0) {
-        return res.status(404).json({ error: "Order not found" });
-       }
+      if (order[0].paymentMethod === "payhere") {
+        // Restores stock and the cart; does nothing if the order is already paid or released.
+        await storage.releasePendingOrder(orderId, "cancelled");
+      }
 
-       res.json(order);
+      res.json(await storage.getOrder(orderId));
     } catch (error) {
       console.error("Payment cancel error:", error);
       res.status(500).json({ error: "Failed to process payment cancellation" });
@@ -618,21 +648,34 @@ export async function registerRoutes(app: Express): Promise<Server> {
         .digest("hex")
         .toUpperCase();
 
-      if (hash !== md5sig) {
+      if (hash !== md5sig || merchant_id !== config.payhere.merchantId) {
         return res.status(400).json({ error: "Invalid signature" });
       }
 
-      // Update order status based on PayHere status
-      if (status_code == 2) { // Payment successful
-        await storage.updateOrder(parseInt(order_id), {
-          status: "paid",
-          paymentId: payment_id
-        });
-      } else if (status_code == -2) { // Payment rejected
-        await storage.updateOrder(parseInt(order_id), {
-          status: "failed",
-          paymentId: payment_id
-        });
+      const orderId = parseInt(order_id);
+      const [order] = await storage.getOrder(orderId);
+      if (!order) {
+        return res.status(404).json({ error: "Order not found" });
+      }
+
+      // The paid amount must match what this order costs.
+      const expectedAmount = (order.total / 100).toFixed(2);
+      if (Number(payhere_amount).toFixed(2) !== expectedAmount || payhere_currency !== "LKR") {
+        console.error(`PayHere amount mismatch for order ${orderId}: got ${payhere_amount} ${payhere_currency}, expected ${expectedAmount} LKR`);
+        return res.status(400).json({ error: "Amount mismatch" });
+      }
+
+      // Status codes: 2 success, 0 pending, -1 cancelled, -2 failed, -3 chargedback
+      const statusCode = Number(status_code);
+      if (statusCode === 2) {
+        await storage.markOrderPaid(orderId, payment_id);
+      } else if (statusCode === -1 || statusCode === -2) {
+        // Gives the stock and the cart back; does nothing if the order is no longer pending.
+        await storage.releasePendingOrder(orderId, "failed");
+        await storage.updateOrder(orderId, { paymentId: payment_id });
+      } else if (statusCode === -3) {
+        console.warn(`PayHere chargeback for order ${orderId} (payment ${payment_id})`);
+        await storage.updateOrder(orderId, { status: "chargedback", paymentId: payment_id });
       }
 
       res.json({ status: "success" });

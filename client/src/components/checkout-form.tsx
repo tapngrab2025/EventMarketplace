@@ -6,7 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Loader2, Tag, X } from "lucide-react";
 import { apiRequest, queryClient } from "@/lib/queryClient";
-// import { useToast } from "@/hooks/use-toast";
+import { useToast } from "@/hooks/use-toast";
 import * as z from "zod";
 import { useLocation } from "wouter";
 import { useCoupon } from "@/hooks/use-coupon";
@@ -21,7 +21,7 @@ const checkoutSchema = z.object({
 
 export function CheckoutForm({ onSuccess, total, items }: { onSuccess: () => void, total: number, items: any[] }) {
   const [, setLocation] = useLocation();
-  // const { toast } = useToast();
+  const { toast } = useToast();
   const { 
     couponCode, 
     setCouponCode, 
@@ -75,16 +75,15 @@ export function CheckoutForm({ onSuccess, total, items }: { onSuccess: () => voi
               price: item.product!.price
             }))
         });
-        console.log(res);
-        // throw new Error("Process stopped for debugging");
-        const formData = await res.json();
-        
+        // The server decides sandbox vs live and signs the amount it calculated itself.
+        const { checkoutUrl, fields } = await res.json();
+
         // Create and submit PayHere form
         const form = document.createElement("form");
         form.method = "POST";
-        form.action = "https://sandbox.payhere.lk/pay/checkout";
-        
-        Object.entries(formData).forEach(([key, value]) => {
+        form.action = checkoutUrl;
+
+        Object.entries(fields as Record<string, unknown>).forEach(([key, value]) => {
           const input = document.createElement("input");
           input.type = "hidden";
           input.name = key;
@@ -103,6 +102,17 @@ export function CheckoutForm({ onSuccess, total, items }: { onSuccess: () => voi
         queryClient.invalidateQueries({ queryKey: ["/api/products"] });
         setLocation(`/payment/thank-you/${data.id}`);
       }
+    },
+    onError: (error: Error) => {
+      // apiRequest throws "<status>: <body>"; show the server's message when there is one.
+      let description = "Could not place your order. Please try again.";
+      const body = error.message.replace(/^\d+:\s*/, "");
+      try {
+        description = JSON.parse(body).message || description;
+      } catch {
+        // not JSON; keep the generic message
+      }
+      toast({ title: "Checkout failed", description, variant: "destructive" });
     },
   });
 
