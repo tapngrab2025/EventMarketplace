@@ -338,6 +338,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
       return res.status(400).json({ message: "Invalid product ID" });
     }
     const product = await storage.getProduct(id);
+    if (!product) return res.sendStatus(404);
+    // Unapproved products are visible only to their own vendor, admins and organizers.
+    if (!product.approved && req.user.role === "vendor") {
+      const stall = await storage.getStall(product.stallId);
+      if (stall?.vendorId !== req.user.id) return res.sendStatus(404);
+    }
     res.json(product);
   });
 
@@ -1045,10 +1051,14 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   app.put("/api/feedback/:feedbackId/status", async (req, res) => {
-    if (!req.isAuthenticated() && !["admin"].includes(req.user.role)) {
+    // Only admins moderate feedback (this used && and let any logged-in user through).
+    if (!req.isAuthenticated() || req.user.role !== "admin") {
       return res.sendStatus(403);
     }
     const feedbackId = parseInt(req.params.feedbackId);
+    if (isNaN(feedbackId)) {
+      return res.status(400).json({ error: "Invalid feedback ID" });
+    }
     const { status } = req.body;
 
     if (status !== "approved" && status !== "rejected") {

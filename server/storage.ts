@@ -37,7 +37,7 @@ import {
   UpdateOrder,
 } from "@shared/schema";
 import { db, pool } from "./db";
-import { eq, ne, and, gte, lte, lt, sql, like, ilike, or, between, inArray, count } from "drizzle-orm";
+import { eq, ne, and, gte, lte, lt, sql, like, ilike, or, between, inArray, count, asc, desc } from "drizzle-orm";
 import session from "express-session";
 import connectPg from "connect-pg-simple";
 import { PgColumn } from "drizzle-orm/pg-core";
@@ -194,18 +194,19 @@ export class DatabaseStorage implements IStorage {
     sortOrder?: string
   ): Promise<{ events: Event[]; total: number }> {
     const offset = (page - 1) * pageSize;
-    let query = db.select().from(events).where(
-      and(eq(events.archived, false), eq(events.approved, true))
-    );
+
+    // Collect every filter and apply them together. Calling .where() twice in Drizzle replaces the
+    // earlier condition, which used to drop the approved/not-archived filter when searching.
+    const conditions = [eq(events.archived, false), eq(events.approved, true)];
 
     if (searchTerm) {
-      query = query.where(
+      conditions.push(
         or(
           ilike(events.name, `%${searchTerm}%`),
           ilike(events.location, `%${searchTerm}%`),
           ilike(events.city, `%${searchTerm}%`)
-        )
-      ) as any;
+        )!
+      );
     }
 
     if (startDate && endDate) {
@@ -213,45 +214,37 @@ export class DatabaseStorage implements IStorage {
       const end = new Date(endDate);
       start.setUTCHours(0, 0, 0, 0);
       end.setUTCHours(23, 59, 59, 999);
-      query = query.where(
+      conditions.push(
         or(
           between(events.startDate, start, end),
           between(events.endDate, start, end)
-        )
-      ) as any;
+        )!
+      );
     }
 
     if (sortBy === "week") {
       const now = new Date();
       const nextWeek = new Date();
       nextWeek.setDate(now.getDate() + 7);
-      query = query.where(
-        between(events.startDate, now, nextWeek)
-      ) as any;
+      conditions.push(between(events.startDate, now, nextWeek));
     }
 
-    // Apply sorting
-    if (sortBy === "newest") {
-      query = query.orderBy(sql`${events.id} desc`) as any;
-    } else if (sortBy === "popular") {
-      // For popular, we don't have a direct metric, so just use id desc for now
-      query = query.orderBy(sql`${events.id} desc`) as any;
-    } else {
-      query = query.orderBy(sql`${events.id} desc`) as any;
-    }
+    const where = and(...conditions);
 
+    // "newest" and "popular" both sort by id for now; there is no popularity metric yet.
     const [eventsList, total] = await Promise.all([
-      query.limit(pageSize).offset(offset),
-      db.select({ count: sql<number>`count(*)` }).from(events).where(
-        and(eq(events.archived, false), eq(events.approved, true))
-      )
+      db.select().from(events).where(where)
+        .orderBy(desc(events.id))
+        .limit(pageSize)
+        .offset(offset),
+      db.select({ count: sql<number>`count(*)::int` }).from(events).where(where),
     ]);
 
     return { events: eventsList, total: total[0].count };
   }
 
   async getEvents(): Promise<Event[]> {
-    return await db.select().from(events).where(eq(events.archived, false)).orderBy(events.id, 'desc');
+    return await db.select().from(events).where(eq(events.archived, false)).orderBy(desc(events.id));
   }
 
   async getEvent(id: number): Promise<Event | undefined> {
@@ -347,7 +340,7 @@ export class DatabaseStorage implements IStorage {
 
   // Stall operations
   async getStalls(): Promise<Stall[]> {
-    return await db.select().from(stalls).where(eq(stalls.archived, false)).orderBy(stalls.id, 'desc');
+    return await db.select().from(stalls).where(eq(stalls.archived, false)).orderBy(desc(stalls.id));
   }
 
   async getStallsByEvent(eventId: number): Promise<Stall[]> {
@@ -427,15 +420,12 @@ export class DatabaseStorage implements IStorage {
     sortOrder?: string
   ): Promise<{ products: Product[]; total: number }> {
     const offset = (page - 1) * pageSize;
-    const query = db.select({ ...products, }).from(products).where(
-      and(eq(products.archived, false), 
-      eq(products.approved, true))
-    );
+
+    // Collect every filter and apply them together (a second .where() would replace the first).
+    const conditions = [eq(products.archived, false), eq(products.approved, true)];
 
     if (searchTerm) {
-      query.where(
-        ilike(products.name, `%${searchTerm}%`)
-      );
+      conditions.push(ilike(products.name, `%${searchTerm}%`));
     }
 
     if (startDate && endDate) {
@@ -444,43 +434,49 @@ export class DatabaseStorage implements IStorage {
       // Set start to beginning of day and end to end of day
       start.setUTCHours(0, 0, 0, 0);
       end.setUTCHours(23, 59, 59, 999);
-      query
-        .leftJoin(stalls, eq(stalls.id, products.stallId))
-        .leftJoin(events, eq(events.id, stalls.eventId))
-        .where(
-          or(
-            between(events.startDate, start, end),
-            between(events.endDate, start, end))
+      // Products whose stall belongs to an event running in the date range
+      conditions.push(
+        inArray(
+          products.stallId,
+          db.select({ id: stalls.id })
+            .from(stalls)
+            .innerJoin(events, eq(events.id, stalls.eventId))
+            .where(or(
+              between(events.startDate, start, end),
+              between(events.endDate, start, end)
+            ))
         )
+      );
     }
 
     if (category) {
-      query.where(eq(products.category, category));
+      conditions.push(eq(products.category, category as Product["category"]));
     }
 
-    if (minPrice !== undefined && maxPrice !== undefined) {
-      query.where(
-        and(
-          gte(products.price, minPrice),
-          lte(products.price, maxPrice)
-        )
-      );
-    } else if (minPrice !== undefined) {
-      query.where(eq(products.price, minPrice));
-    } else if (maxPrice !== undefined) {
-      query.where(eq(products.price, maxPrice));
+    if (minPrice !== undefined && !isNaN(minPrice)) {
+      conditions.push(gte(products.price, minPrice));
+    }
+    if (maxPrice !== undefined && !isNaN(maxPrice)) {
+      conditions.push(lte(products.price, maxPrice));
     }
 
-    if (sortBy && sortOrder) {
-      query.orderBy(sortBy, sortOrder);
-    }
+    const where = and(...conditions);
+
+    // Only allow sorting by known columns; sortBy used to be passed to SQL unchecked.
+    const sortColumns = {
+      id: products.id,
+      name: products.name,
+      price: products.price,
+    } as const;
+    const sortColumn = sortColumns[sortBy as keyof typeof sortColumns] ?? products.id;
+    const orderBy = sortOrder?.toLowerCase() === "asc" ? asc(sortColumn) : desc(sortColumn);
 
     const [productsPaginates, total] = await Promise.all([
-      query.limit(pageSize).offset(offset),
-      db.select({ count: sql<number>`count(*)` }).from(products).where(
-        and(eq(products.archived, false), 
-        eq(products.approved, true))
-      )
+      db.select().from(products).where(where)
+        .orderBy(orderBy)
+        .limit(pageSize)
+        .offset(offset),
+      db.select({ count: sql<number>`count(*)::int` }).from(products).where(where),
     ]);
 
     return { products: productsPaginates, total: total[0].count };
@@ -490,13 +486,13 @@ export class DatabaseStorage implements IStorage {
     return await db.select().from(products).where(
       and(eq(products.archived, false), 
       eq(products.approved, true))
-    ).orderBy(products.id, 'desc');
+    ).orderBy(desc(products.id));
   }
 
   async getProductsAll(): Promise<Product[]> {
     return await db.select().from(products).where(
       and(eq(products.archived, false))
-    ).orderBy(products.id, 'desc');
+    ).orderBy(desc(products.id));
   }
 //where(and(eq(products.id, id), eq(products.archived, false)));
   async getProductsFeatured(): Promise<ProductWithDetails[]> {
@@ -505,7 +501,7 @@ export class DatabaseStorage implements IStorage {
       .where(and(eq(products.archived, false),eq(products.featured, true)))
       .leftJoin(stalls, eq(stalls.id, products.stallId))
       .leftJoin(events, eq(events.id, stalls.eventId))
-      .orderBy(products.id, 'desc');
+      .orderBy(desc(products.id));
   }
 
   async getProductsForFeaturedManager(): Promise<ProductWithDetails[]> {
@@ -525,7 +521,7 @@ export class DatabaseStorage implements IStorage {
       .where(eq(products.archived, false))
       .leftJoin(stalls, eq(stalls.id, products.stallId))
       .leftJoin(events, eq(events.id, stalls.eventId))
-      .orderBy(products.id, 'desc');
+      .orderBy(desc(products.id));
   }
 
   async updateFeaturedProducts(productIds: number[], featured: boolean): Promise<void> {
@@ -621,7 +617,7 @@ export class DatabaseStorage implements IStorage {
         )
       )
       .limit(4)
-      .orderBy(products.id, 'asc');
+      .orderBy(asc(products.id));
     return relativeProducts;
   }
 
@@ -636,7 +632,8 @@ export class DatabaseStorage implements IStorage {
     const [product] = await db
       .select()
       .from(products)
-      .where(and(eq(products.id, id), eq(products.archived, false), eq(products.approved, true)));
+      // No approved filter: vendors must be able to load and edit products still awaiting approval.
+      .where(and(eq(products.id, id), eq(products.archived, false)));
     return product;
   }
 
@@ -1180,7 +1177,7 @@ export class DatabaseStorage implements IStorage {
       .leftJoin(stalls, eq(stalls.id, products.stallId))
       .leftJoin(events, eq(events.id, stalls.eventId))
       .where(eq(orders.user_id, userId))
-      .orderBy(orders.createdAt, 'desc');
+      .orderBy(desc(orders.createdAt));
   }
 
   async getOrder(order_id: number): Promise<Order[]> {
@@ -1379,7 +1376,7 @@ export class DatabaseStorage implements IStorage {
       .from(events)
       .innerJoin(stalls, eq(stalls.eventId, events.id))
       .where(and(eq(stalls.vendorId, vendorId), eq(events.archived, false)))
-      .orderBy(events.startDate, 'desc');
+      .orderBy(desc(events.startDate));
 
     // Distinct by event id
     const seen = new Set<number>();
@@ -1393,7 +1390,7 @@ export class DatabaseStorage implements IStorage {
       .select()
       .from(stalls)
       .where(and(eq(stalls.vendorId, vendorId), eq(stalls.eventId, eventId), eq(stalls.archived, false)))
-      .orderBy(stalls.id, 'asc');
+      .orderBy(asc(stalls.id));
   }
 
   // Vendor: orders for a specific stall (with items limited to that stall)
@@ -1423,7 +1420,7 @@ export class DatabaseStorage implements IStorage {
       .innerJoin(orderItems, eq(orderItems.orderId, orders.id))
       .innerJoin(products, eq(products.id, orderItems.productId))
       .where(eq(products.stallId, stallId))
-      .orderBy(orders.createdAt, 'desc');
+      .orderBy(desc(orders.createdAt));
 
     // Group items by order
     const byOrder = new Map<number, any>();
@@ -1470,11 +1467,14 @@ export class DatabaseStorage implements IStorage {
       .innerJoin(orderItems, eq(orderItems.orderId, orders.id))
       .innerJoin(products, eq(products.id, orderItems.productId))
       .innerJoin(stalls, eq(stalls.id, products.stallId))
+      // Match delivery status per order AND stall; joining on the order alone repeated every item
+      // once per stall in the order.
       .leftJoin(orderDeliveryStatus, and(
-        eq(orderDeliveryStatus.orderId, orders.id)
+        eq(orderDeliveryStatus.orderId, orders.id),
+        eq(orderDeliveryStatus.stallId, stalls.id)
       ))
       .where(and(eq(stalls.vendorId, vendorId), eq(stalls.eventId, eventId)))
-      .orderBy(orders.createdAt, 'desc');
+      .orderBy(desc(orders.createdAt));
 
     const byOrder = new Map<number, any>();
     for (const r of rows) {
@@ -1637,7 +1637,7 @@ export class DatabaseStorage implements IStorage {
         eq(orderDeliveryStatus.stallId, stalls.id)
       ))
       .where(eq(stalls.vendorId, vendorId))
-      .orderBy(orders.createdAt, 'desc');
+      .orderBy(desc(orders.createdAt));
 
     if (rows.length === 0) {
       return [];
@@ -1829,7 +1829,7 @@ export class DatabaseStorage implements IStorage {
       .select()
       .from(events)
       .where(eq(events.archived, true))
-      .orderBy(events.endDate, 'desc');
+      .orderBy(desc(events.endDate));
   }
 
   // Get archived stalls
@@ -1838,7 +1838,7 @@ export class DatabaseStorage implements IStorage {
       .select()
       .from(stalls)
       .where(eq(stalls.archived, true))
-      .orderBy(stalls.id, 'desc');
+      .orderBy(desc(stalls.id));
   }
 
   // Get archived products
@@ -1847,7 +1847,7 @@ export class DatabaseStorage implements IStorage {
       .select()
       .from(products)
       .where(eq(products.archived, true))
-      .orderBy(products.id, 'desc');
+      .orderBy(desc(products.id));
   }
 
   // Archive expired events, stalls, and products
@@ -2156,7 +2156,7 @@ export class DatabaseStorage implements IStorage {
           eq(product_feedback.status, "approved")
         )
       )
-      .orderBy(product_feedback.createdAt, "desc");
+      .orderBy(desc(product_feedback.createdAt));
   }
 
   async updateFeedbackStatus(feedbackId: number, status: "approved" | "rejected"): Promise<void> {

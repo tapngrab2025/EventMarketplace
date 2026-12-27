@@ -20,6 +20,14 @@ declare global {
 
 const scryptAsync = promisify(scrypt);
 
+// JWTs for the vendor mobile API. Uses JWT_SECRET, or SESSION_SECRET when that is not set;
+// there is deliberately no hard-coded fallback, since anyone could forge tokens with a known one.
+function getJwtSecret(): string {
+  const secret = process.env.JWT_SECRET || process.env.SESSION_SECRET;
+  if (!secret) throw new Error("JWT_SECRET or SESSION_SECRET must be set");
+  return secret;
+}
+
 export async function hashPassword(password: string): Promise<string> {
   const salt = randomBytes(16).toString("hex");
   const derivedKey = await scryptAsync(password, salt, 64) as Buffer;
@@ -191,8 +199,7 @@ export function setupAuth(app: Express) {
 
   // Helper to sign JWTs for API authentication (does not change existing session-based login)
   function signToken(user: SelectUser): string {
-    const secret = process.env.JWT_SECRET || "dev-secret";
-    return jwt.sign({ id: user.id, role: user.role }, secret, { expiresIn: "24h" });
+    return jwt.sign({ id: user.id, role: user.role }, getJwtSecret(), { expiresIn: "24h" });
   }
 
   // Issue a JWT on successful credential authentication without creating a session
@@ -215,8 +222,7 @@ export function setupAuth(app: Express) {
   // Generate a JWT for the currently authenticated session user
   app.post("/api/token", async (req: Request, res: Response) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
-    const token = jwt.sign({ id: req.user.id, role: req.user.role }, process.env.JWT_SECRET || "dev-secret", { expiresIn: "24h" });
-    res.json({ token });
+    res.json({ token: signToken(req.user) });
   });
 
   app.post("/api/logout", (req, res, next) => {
@@ -288,12 +294,21 @@ export function setupAuth(app: Express) {
     res.json(users);
   });
 
-  app.patch("/api/users/:id/role", async (req, res) => {
+  app.patch("/api/users/:id/role", async (req, res, next) => {
     if (!req.isAuthenticated() || req.user.role !== "admin") return res.sendStatus(401);
-    const user = await storage.updateUseRole(
-      parseInt(req.params.id), 
-      req.body.role as "admin" | "vendor" | "customer" | "organizer"
-    );
+    const id = parseInt(req.params.id);
+    const roles = ["admin", "vendor", "customer", "organizer"] as const;
+    const role = req.body.role as (typeof roles)[number];
+    if (isNaN(id) || !roles.includes(role)) {
+      return res.status(400).json({ message: "Invalid user ID or role" });
+    }
+    try {
+      const user = await storage.updateUseRole(id, role);
+      if (!user) return res.sendStatus(404);
+      res.json(user);
+    } catch (err) {
+      next(err);
+    }
   });
 
   app.patch("/api/users/:id/status", async (req, res) => {
@@ -382,9 +397,10 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
     const match = (header as string).match(/^Bearer\s+(.+)$/i);
     const token = match?.[1];
     if (!token) return res.sendStatus(401);
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || "dev-secret") as { id: number; role: string };
+    const decoded = jwt.verify(token, getJwtSecret()) as { id: number; role: string };
     const user = await storage.getUser(decoded.id);
-    if (!user) return res.sendStatus(401);
+    // Deactivated accounts lose API access even if they still hold a valid token.
+    if (!user || user.status === "inactive") return res.sendStatus(401);
     (req as any).user = user as SelectUser;
     return next();
   } catch (err) {
