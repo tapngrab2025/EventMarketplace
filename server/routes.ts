@@ -5,6 +5,7 @@ import { storage, OrderValidationError } from "./storage";
 import { insertEventSchema } from "@shared/schema";
 import { insertProductFeedbackSchema } from "@shared/schema";
 import { insertCouponSchema } from "@shared/schema";
+import { insertContactMessageSchema, insertVendorApplicationSchema } from "@shared/schema";
 import crypto from "crypto";
 import { config } from "./config";
 import { exit } from "process";
@@ -713,6 +714,15 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  // Orders split by stall, with items and pickup status (account page)
+  app.get("/api/user/orders/details", requireAuth, async (req, res) => {
+    try {
+      res.json(await storage.getUserOrderDetails(req.user!.id));
+    } catch (error) {
+      res.status(500).json({ message: "Failed to fetch orders" });
+    }
+  });
+
   app.get("/api/user/orders", requireAuth,  async (req, res) => {
     // if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
@@ -783,6 +793,80 @@ export async function registerRoutes(app: Express): Promise<Server> {
     } catch (error) {
       res.status(500).json({ error: "Failed to update delivery status" });
     }
+  });
+
+  /**
+   * Public forms (stall applications, contact messages) allow a few sends per connection
+   * per hour. Returns false once the limit is reached; call `record` after a successful send.
+   */
+  function hourlyLimit(max: number) {
+    const times = new Map<string, number[]>();
+    return {
+      allowed(ip: string) {
+        const hourAgo = Date.now() - 60 * 60 * 1000;
+        const recent = (times.get(ip) ?? []).filter((t) => t > hourAgo);
+        times.set(ip, recent);
+        return recent.length < max;
+      },
+      record(ip: string) {
+        times.set(ip, [...(times.get(ip) ?? []), Date.now()]);
+      },
+    };
+  }
+
+  // "Apply for a stall" from the Sell with us page. Public, so it has a hidden honeypot
+  // field and a small per-address limit to keep bots out.
+  const applicationLimit = hourlyLimit(5);
+  app.post("/api/vendor-applications", async (req, res) => {
+    if (req.body?.website) return res.status(201).json({ ok: true }); // honeypot: pretend it worked
+    const ip = req.ip ?? "unknown";
+    if (!applicationLimit.allowed(ip)) {
+      return res.status(429).json({ message: "Too many applications from this connection. Please try again later." });
+    }
+    const parsed = insertVendorApplicationSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ message: parsed.error.issues[0]?.message ?? "Please check the form." });
+    }
+    try {
+      const application = await storage.createVendorApplication({ ...parsed.data, userId: req.user?.id ?? null });
+      applicationLimit.record(ip);
+      res.status(201).json({ id: application.id });
+    } catch (error) {
+      console.error("Failed to save vendor application", error);
+      res.status(500).json({ message: "We couldn’t send your application. Please try again." });
+    }
+  });
+
+  // Contact page messages; same protection as applications.
+  const contactLimit = hourlyLimit(5);
+  app.post("/api/contact-messages", async (req, res) => {
+    if (req.body?.website) return res.status(201).json({ ok: true }); // honeypot
+    const ip = req.ip ?? "unknown";
+    if (!contactLimit.allowed(ip)) {
+      return res.status(429).json({ message: "Too many messages from this connection. Please try again later." });
+    }
+    const parsed = insertContactMessageSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ message: parsed.error.issues[0]?.message ?? "Please check the form." });
+    }
+    try {
+      const message = await storage.createContactMessage({ ...parsed.data, userId: req.user?.id ?? null });
+      contactLimit.record(ip);
+      res.status(201).json({ id: message.id });
+    } catch (error) {
+      console.error("Failed to save contact message", error);
+      res.status(500).json({ message: "We couldn’t send your message. Please try again." });
+    }
+  });
+
+  app.get("/api/contact-messages", async (req, res) => {
+    if (!req.isAuthenticated() || req.user.role !== "admin") return res.sendStatus(403);
+    res.json(await storage.getContactMessages());
+  });
+
+  app.get("/api/vendor-applications", async (req, res) => {
+    if (!req.isAuthenticated() || req.user.role !== "admin") return res.sendStatus(403);
+    res.json(await storage.getVendorApplications());
   });
 
   app.post("/api/subscribers", async (req, res) => {

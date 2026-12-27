@@ -42,6 +42,15 @@ export async function comparePasswords(supplied: string, stored: string): Promis
 
 // Remove the duplicate comparePasswords function below
 
+/** A user record without the password hash, for sending to the browser. */
+export function publicUser<T extends { password?: unknown }>(user: T): Omit<T, "password">;
+export function publicUser<T extends { password?: unknown }>(user: T | null | undefined): Omit<T, "password"> | null;
+export function publicUser<T extends { password?: unknown }>(user: T | null | undefined) {
+  if (!user) return null;
+  const { password: _password, ...rest } = user;
+  return rest;
+}
+
 export const localStrategy = new LocalStrategy(async (username, password, done) => {
   try {
     const user = await storage.getUserByUsername(username);
@@ -87,9 +96,16 @@ export function setupAuth(app: Express) {
   passport.use(
     new LocalStrategy(async (username, password, done) => {
       try {
-        const user = await storage.getUserByUsername(username);
+        // The login form takes a username or an email address.
+        const login = String(username ?? "").trim();
+        let user = await storage.getUserByUsername(login);
+        if (!user && login.includes("@")) {
+          user =
+            (await storage.getUserByUserEmail(login)) ??
+            (await storage.getUserByUserEmail(login.toLowerCase()));
+        }
         if (!user || !(await comparePasswords(password, user.password))) {
-          return done(null, false);
+          return done(null, false, { message: "That email or password isn’t right." });
         }
         if (user.status === "inactive") {
           return done(null, false, { message: "Account is inactive" });
@@ -133,14 +149,33 @@ export function setupAuth(app: Express) {
   app.post("/api/register", async (req, res, next) => {
     const cartToken = req.body['X-Cart-Token'] as any;
     try {
-      const existingUser = await storage.getUserByUsername(req.body.username);
-      if (existingUser) {
-        return res.status(400).json({ message: "User name exists" });
+      const { password, phoneNumber, fullName } = req.body;
+      const email = String(req.body.email ?? "").trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return res.status(400).json({ message: "Enter a valid email address." });
       }
-  
-      // Only extract essential user data and phone number
-      const { username, password, email, phoneNumber } = req.body;
-      
+      if (typeof password !== "string" || password.length < 8) {
+        return res.status(400).json({ message: "Use at least 8 characters for your password." });
+      }
+      if (await storage.getUserByUserEmail(email)) {
+        return res.status(400).json({ message: "An account with this email already exists. Log in instead." });
+      }
+
+      // The new sign-up form has no username field, so make one from the email address.
+      let username = String(req.body.username ?? "").trim();
+      if (username) {
+        if (await storage.getUserByUsername(username)) {
+          return res.status(400).json({ message: "That username is taken." });
+        }
+      } else {
+        const base = email.split("@")[0].toLowerCase().replace(/[^a-z0-9._]/g, "").slice(0, 20) || "user";
+        username = base;
+        while (await storage.getUserByUsername(username)) {
+          username = `${base}${Math.floor(1000 + Math.random() * 9000)}`;
+        }
+      }
+      const [firstName, ...rest] = String(fullName ?? "").trim().split(/\s+/).filter(Boolean);
+
       // Create the user with minimal data
       const user = await storage.createUser({
         username,
@@ -155,6 +190,7 @@ export function setupAuth(app: Express) {
           userId: user.id,
           gender: "not_to_disclose", // Default gender
           phoneNumber: phoneNumber || "", // Include phone number
+          ...(firstName ? { firstName, lastName: rest.join(" ") || null } : {}),
           // Remove the incorrect default date
         });
       }
@@ -164,7 +200,7 @@ export function setupAuth(app: Express) {
       }
       req.login(user, (err) => {
         if (err) return next(err);
-        res.status(201).json(user);
+        res.status(201).json(publicUser(user));
       });
     } catch (err) {
       next(err);
@@ -189,7 +225,7 @@ export function setupAuth(app: Express) {
         
         req.login(user, (err) => {
           if (err) return next(err);
-          res.json(user);
+          res.json(publicUser(user));
         });
       } catch (err) {
         next(err);
@@ -242,7 +278,7 @@ export function setupAuth(app: Express) {
 
   app.get("/api/user", (req, res) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
-    res.json(req.user);
+    res.json(publicUser(req.user));
   });
 
   app.get("/api/user/profile", async (req, res) => {
@@ -259,6 +295,20 @@ export function setupAuth(app: Express) {
   app.put("/api/user/profile", async (req, res, next) => {
     if (!req.isAuthenticated()) return res.sendStatus(401);
     try {
+      // Another account already using the new email would otherwise be a database error.
+      if (typeof req.body.email === "string") {
+        req.body.email = req.body.email.trim().toLowerCase();
+        const owner = await storage.getUserByUserEmail(req.body.email);
+        if (owner && owner.id !== req.user.id) {
+          return res.status(400).json({ message: "Another account already uses this email address." });
+        }
+      }
+      // The account page sends one "full name"; the profile stores first and last names.
+      let names: { firstName?: string; lastName?: string | null } = {};
+      if (typeof req.body.fullName === "string" && req.body.fullName.trim()) {
+        const [firstName, ...rest] = req.body.fullName.trim().split(/\s+/);
+        names = { firstName, lastName: rest.join(" ") || null };
+      }
 
       const [updatedUser, updatedProfile] = await storage.updateUser(req.user.id, {
         username: req.body.username,
@@ -276,13 +326,14 @@ export function setupAuth(app: Express) {
         phoneNumber: req.body.phoneNumber,
         socialMedia: req.body.socialMedia,
         occupation: req.body.occupation,
+        ...names,
       });
 
       if (!updatedUser) {
         return res.status(404).json({ message: "User not found" });
       }
 
-      res.json({ user: updatedUser, profile: updatedProfile });
+      res.json({ user: publicUser(updatedUser), profile: updatedProfile });
     } catch (err) {
       next(err);
     }
@@ -291,7 +342,7 @@ export function setupAuth(app: Express) {
   app.get("/api/users", async (req, res) => {
     if (!req.isAuthenticated() || req.user.role !== "admin") return res.sendStatus(401);
     const users = await storage.getUsers(req.user.id);
-    res.json(users);
+    res.json(users.map((u) => publicUser(u)));
   });
 
   app.patch("/api/users/:id/role", async (req, res, next) => {
@@ -305,7 +356,7 @@ export function setupAuth(app: Express) {
     try {
       const user = await storage.updateUseRole(id, role);
       if (!user) return res.sendStatus(404);
-      res.json(user);
+      res.json(publicUser(user));
     } catch (err) {
       next(err);
     }
@@ -320,7 +371,7 @@ export function setupAuth(app: Express) {
       req.body.status as "active" | "inactive"
     );
     if (!user) return res.sendStatus(404);
-    res.json(user);
+    res.json(publicUser(user));
   });
   const upload = multer({
     storage: multer.memoryStorage(),

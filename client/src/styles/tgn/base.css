@@ -1,0 +1,521 @@
+/* The few Bootstrap 5 pieces the Tap Grab Now design relies on, re-created so Bootstrap's own
+   stylesheet (which would clash with Tailwind and the dashboards) is never loaded.
+   Everything is scoped under .tgn, like the generated style.css. */
+
+/* ---------- Container (Bootstrap .container; max-width matches mediaqueries.css) ---------- */
+.tgn .tgn-container {
+  --bs-gutter-x: 1.5rem;
+  width: 100%;
+  margin-inline: auto;
+  padding-inline: calc(var(--bs-gutter-x) * 0.5);
+}
+
+@media (min-width: 576px) {
+  .tgn .tgn-container { max-width: 540px; }
+}
+@media (min-width: 768px) {
+  .tgn .tgn-container { max-width: 720px; }
+}
+@media (min-width: 992px) {
+  .tgn .tgn-container { max-width: 960px; }
+}
+/* ≥1200px: 1188px comes from mediaqueries.css */
+
+/* ---------- Helpers ---------- */
+.tgn .visually-hidden,
+.tgn .visually-hidden-focusable:not(:focus):not(:focus-within) {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+}
+
+.tgn .m-0 {
+  margin: 0 !important;
+}
+
+/* ---------- Reboot defaults Tailwind's preflight removes ---------- */
+.tgn a {
+  text-decoration: underline;
+}
+
+.tgn ul,
+.tgn ol {
+  padding-left: 2rem;
+  margin-top: 0;
+  margin-bottom: 1rem;
+  list-style: revert;
+}
+
+.tgn dd {
+  margin-left: 0;
+}
+
+/* ---------- Mobile menu (Bootstrap .offcanvas.offcanvas-end, driven by Radix Dialog) ---------- */
+.tgn-offcanvas-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1040;
+  background: #000;
+  opacity: 0.5;
+}
+
+.tgn-offcanvas-backdrop[data-state="open"] {
+  animation: tgn-fade-in 0.3s ease-out;
+}
+
+.tgn.offcanvas {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 1045;
+  display: flex;
+  flex-direction: column;
+  width: 400px;
+  max-width: 100%;
+  background: var(--color-white);
+  border-left: 1px solid rgba(0, 0, 0, 0.175);
+  outline: 0;
+  overflow-x: visible;
+}
+
+.tgn.offcanvas[data-state="open"] {
+  animation: tgn-slide-in 0.3s ease-out;
+}
+
+.tgn.offcanvas[data-state="closed"] {
+  animation: tgn-slide-out 0.3s ease-in;
+}
+
+.tgn .offcanvas-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 1rem;
+}
+
+.tgn .offcanvas-body {
+  flex-grow: 1;
+  padding: 1rem;
+  overflow-y: auto;
+}
+
+.tgn .btn-close {
+  box-sizing: content-box;
+  width: 1em;
+  height: 1em;
+  padding: 0.25em;
+  border: 0;
+  border-radius: 0.375rem;
+  background: transparent url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='%23000'%3e%3cpath d='M.293.293a1 1 0 0 1 1.414 0L8 6.586 14.293.293a1 1 0 1 1 1.414 1.414L9.414 8l6.293 6.293a1 1 0 0 1-1.414 1.414L8 9.414l-6.293 6.293a1 1 0 0 1-1.414-1.414L6.586 8 .293 1.707a1 1 0 0 1 0-1.414z'/%3e%3c/svg%3e") center / 1em auto no-repeat;
+  opacity: 0.5;
+  cursor: pointer;
+}
+
+.tgn .btn-close:hover {
+  opacity: 0.75;
+}
+
+/* ---------- Carousels (Owl's own base styles; the design CSS styles the rest) ---------- */
+.tgn .owl-carousel {
+  position: relative;
+  width: 100%;
+}
+
+.tgn .owl-stage-outer {
+  position: relative;
+  overflow: hidden;
+}
+
+.tgn .owl-stage {
+  display: flex;
+  touch-action: pan-y pinch-zoom;
+}
+
+.tgn .owl-item {
+  flex: none;
+  min-width: 0;
+}
+
+.tgn .owl-dots[hidden],
+.tgn .owl-nav.disabled {
+  display: none;
+}
+
+.tgn .owl-dot,
+.tgn .owl-nav button {
+  border: 0;
+  background: none;
+  cursor: pointer;
+  font: inherit;
+}
+
+/* ---------- FAQ accordion (Radix; Bootstrap's .collapse is not loaded) ---------- */
+.tgn .tgn-accordion-content {
+  overflow: hidden;
+}
+
+.tgn .tgn-accordion-content[data-state="open"] {
+  animation: tgn-accordion-open var(--dur-med, 0.3s) var(--ease-out, ease-out);
+}
+
+.tgn .tgn-accordion-content[data-state="closed"] {
+  animation: tgn-accordion-close var(--dur-fast, 0.2s) ease-in;
+}
+
+@keyframes tgn-accordion-open {
+  from { height: 0; }
+  to { height: var(--radix-accordion-content-height); }
+}
+
+@keyframes tgn-accordion-close {
+  from { height: var(--radix-accordion-content-height); }
+  to { height: 0; }
+}
+
+/* Mobile menu "Log out" is a button styled like the links around it. */
+.tgn .tgn-mobile-menu__button {
+  width: 100%;
+  border: 0;
+  text-align: left;
+  cursor: pointer;
+}
+
+/* ---------- Account menu (not in the design; built from its tokens) ---------- */
+.tgn.tgn-account-menu {
+  z-index: 1050;
+  min-width: 13rem;
+  padding: var(--space-2);
+  border-radius: var(--radius-md);
+  background: var(--color-white);
+  box-shadow: var(--shadow-md);
+  overflow: hidden;
+}
+
+.tgn .tgn-account-menu__name {
+  padding: var(--space-2) var(--space-3);
+  color: var(--color-muted);
+  font-size: var(--fs-sm);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tgn .tgn-account-menu__item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  color: var(--color-ink);
+  font-weight: 500;
+  cursor: pointer;
+  outline: none;
+}
+
+.tgn .tgn-account-menu__item i {
+  width: 1rem;
+  color: var(--color-navy);
+}
+
+.tgn .tgn-account-menu__item[data-highlighted] {
+  background: var(--color-sky-50);
+  color: var(--color-navy);
+}
+
+.tgn .tgn-account-menu__item[data-disabled] {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+/* ---------- Listing "Show more" (not in the design) ---------- */
+.tgn .tgn-more {
+  display: flex;
+  justify-content: center;
+  margin-top: var(--space-7);
+}
+
+.tgn .tgn-more__count {
+  margin-left: var(--space-1);
+  color: var(--color-muted);
+  font-weight: 400;
+}
+
+/* ---------- Cart and checkout extras (not in the design) ---------- */
+.tgn .tgn-coupon {
+  display: flex;
+  gap: var(--space-2);
+  margin: var(--space-4) 0;
+}
+
+.tgn .tgn-coupon .form-field__control {
+  flex: 1;
+  min-width: 0;
+}
+
+.tgn .tgn-coupon__applied {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin: 0;
+  color: var(--color-navy);
+}
+
+.tgn .tgn-coupon__applied .summary__link {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+
+.tgn .tgn-line-warning {
+  color: var(--color-orange);
+  font-weight: 600;
+}
+
+.tgn .cart-line--unavailable {
+  grid-template-columns: 1fr;
+  opacity: 0.75;
+}
+
+.tgn .summary .tgn-notice {
+  margin-top: var(--space-4);
+}
+
+/* ---------- Account extras (not in the design) ---------- */
+.tgn .account__side {
+  display: grid;
+  gap: var(--space-2);
+  align-self: start;
+  min-width: 0;
+}
+
+.tgn .account__links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: 0.25rem;
+}
+
+.tgn .account__links .account__tab {
+  background: transparent;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.tgn .account__links .account__tab:hover {
+  background: var(--color-sky-100);
+}
+
+.tgn .account__tab {
+  cursor: pointer;
+}
+
+.tgn .status--waiting {
+  background: var(--color-peach-50);
+  color: var(--color-orange-hover);
+}
+
+.tgn .status--cancelled {
+  background: var(--color-pill);
+  color: var(--color-muted);
+  text-decoration: line-through;
+}
+
+.tgn .order-row p {
+  margin: var(--space-1) 0 0;
+  color: var(--color-muted);
+  font-size: var(--fs-sm);
+}
+
+.tgn .pass__qr {
+  height: auto;
+}
+
+.tgn .pass + .pass {
+  margin-top: var(--space-5);
+}
+
+.tgn .pass a {
+  color: var(--color-white);
+}
+
+@media (min-width: 992px) {
+  .tgn .account__links {
+    flex-direction: column;
+  }
+}
+
+/* ---------- Product reviews (shared Tailwind form and list inside a design card) ---------- */
+.tgn .tgn-feedback {
+  padding: var(--space-6);
+  border-radius: var(--radius-lg);
+  background: var(--color-white);
+  box-shadow: var(--shadow-sm);
+}
+
+.tgn .tgn-feedback__block {
+  margin-bottom: var(--space-6);
+  padding-bottom: var(--space-6);
+  border-bottom: 1px solid var(--color-line);
+}
+
+.tgn .tgn-feedback__title {
+  margin-bottom: var(--space-4);
+  font-size: var(--fs-h5);
+}
+
+/* ---------- Event page extras (not in the design; built from its tokens) ---------- */
+.tgn .tgn-offers {
+  margin-top: var(--space-6);
+  padding: var(--space-5);
+  border: 1px dashed var(--color-orange);
+  border-radius: var(--radius-lg);
+  background: var(--color-peach-50);
+}
+
+.tgn .tgn-offers__title {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+  color: var(--color-navy-deep);
+  font-size: var(--fs-h5);
+}
+
+.tgn .tgn-offers__title i {
+  color: var(--color-orange);
+}
+
+.tgn .tgn-offers__list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin: var(--space-4) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tgn .tgn-offers__item {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: baseline;
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--radius-pill);
+  background: var(--color-white);
+  box-shadow: var(--shadow-sm);
+}
+
+.tgn .tgn-offers__code {
+  color: var(--color-navy);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.tgn .tgn-offers__value {
+  color: var(--color-orange);
+  font-weight: 700;
+}
+
+.tgn .tgn-offers__meta,
+.tgn .tgn-offers__note {
+  color: var(--color-muted);
+  font-size: var(--fs-sm);
+}
+
+.tgn .tgn-offers__note {
+  margin-top: var(--space-3);
+}
+
+.tgn .tgn-notice {
+  display: flex;
+  gap: var(--space-2);
+  align-items: baseline;
+  margin-bottom: var(--space-5);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  background: var(--color-sky-50);
+  color: var(--color-navy-deep);
+}
+
+.tgn .check-list + .tgn-notice {
+  margin-top: var(--space-5);
+  margin-bottom: 0;
+}
+
+.tgn .tgn-zone-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  text-decoration: underline;
+  text-decoration-color: rgba(0, 19, 156, 0.3);
+  text-underline-offset: 0.2em;
+  cursor: pointer;
+}
+
+.tgn .tgn-zone-link:hover {
+  color: var(--color-orange);
+  text-decoration-color: currentColor;
+}
+
+.tgn .tgn-zone-meta {
+  display: block;
+  color: var(--color-muted);
+  font-size: var(--fs-sm);
+}
+
+@keyframes tgn-fade-in {
+  from { opacity: 0; }
+}
+
+@keyframes tgn-slide-in {
+  from { transform: translateX(100%); }
+}
+
+@keyframes tgn-slide-out {
+  to { transform: translateX(100%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tgn.offcanvas,
+  .tgn-offcanvas-backdrop,
+  .tgn .tgn-accordion-content {
+    animation: none !important;
+  }
+}
+
+/* ---------- Form sent state (not in the design) ---------- */
+.tgn .tgn-sent {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-3);
+  outline: none;
+}
+
+.tgn .tgn-sent__title {
+  font-size: var(--fs-h5);
+}
+
+.tgn .tgn-sent p {
+  margin: 0;
+}
+
+.tgn .tgn-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--space-3);
+}

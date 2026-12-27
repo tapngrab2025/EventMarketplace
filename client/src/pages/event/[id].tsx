@@ -1,355 +1,319 @@
+import { useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { useLocation, useRoute } from "wouter";
-import { Event, Product, Stall } from "@shared/schema";
+import { Link, useRoute } from "wouter";
+import type { Coupon, Event, Product, Stall } from "@shared/schema";
+import { ChipScroller } from "@/components/public/ChipScroller";
+import { EventCard } from "@/components/public/EventCard";
+import { ProductCard } from "@/components/public/ProductCard";
+import { usePageMotion } from "@/components/public/usePageMotion";
 import {
-  CalendarDays,
-  CheckCircle2,
-  Loader2,
-  MapPin,
-  Package,
-  ShoppingCart,
-  Ticket,
-  Store,
-} from "lucide-react";
-import { Button } from "@/components/ui/button";
-import {
-  Carousel,
-  CarouselContent,
-  CarouselItem,
-  CarouselNext,
-  CarouselPrevious,
-} from "@/components/ui/carousel";
-import { useCart } from "@/hooks/use-cart";
-import { EventCoupons } from "@/components/coupon/event-coupons";
-import { type KeyboardEvent, useEffect, useMemo, useState } from "react";
-import { DEFAULT_IMAGES } from "@/config/constants";
-import NotFound from "../not-found";
-// import publisherImage from "@/assets/publisher.png";
+  byOpenThenRecent,
+  formatDateRange,
+  isLive,
+  isOpen,
+  isPublic,
+  showFallback,
+} from "@/components/public/event-utils";
+import { NotFoundContent } from "../not-found";
 
-type StallWithProducts = Stall & {
-  products?: Product[];
-};
+type StallWithProducts = Stall & { products?: Product[] };
+
+/** Stalls and products visitors may see: approved, not archived. */
+function publicStalls(stalls: StallWithProducts[] | undefined) {
+  return (stalls ?? [])
+    .filter((s) => s.approved && !s.archived)
+    .map((s) => ({ ...s, products: (s.products ?? []).filter((p) => p.approved && !p.archived) }));
+}
+
+function heroBadge(event: Event) {
+  const now = Date.now();
+  if (isLive(event, now)) return { text: "Live now", tone: "live" };
+  if (isOpen(event, now)) return { text: "Pre-orders open", tone: "live" };
+  return { text: "Event ended", tone: "dark" };
+}
+
+function whenText(event: Event) {
+  if (isLive(event)) return `On now, until ${formatDateRange(event.endDate, event.endDate)}`;
+  return formatDateRange(event.startDate, event.endDate);
+}
+
+function Offers({ eventId }: { eventId: number }) {
+  const { data: coupons } = useQuery<Coupon[]>({ queryKey: [`/api/events/${eventId}/coupons`] });
+  if (!coupons?.length) return null;
+  return (
+    <div className="tgn-offers" aria-labelledby="offers-title">
+      <h2 className="tgn-offers__title" id="offers-title">
+        <i className="fa-solid fa-ticket" aria-hidden="true" /> Event offers
+      </h2>
+      <ul className="tgn-offers__list">
+        {coupons.map((c) => (
+          <li className="tgn-offers__item" key={c.id}>
+            <code className="tgn-offers__code">{c.code}</code>
+            <span className="tgn-offers__value">{c.discountPercentage}% off</span>
+            {c.expiresAt && (
+              <span className="tgn-offers__meta">
+                until {new Date(c.expiresAt).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}
+              </span>
+            )}
+          </li>
+        ))}
+      </ul>
+      <p className="tgn-offers__note">Enter the code at checkout.</p>
+    </div>
+  );
+}
 
 export default function EventDetailsPage() {
-  const { addToCart } = useCart();
+  const rootRef = useRef<HTMLDivElement>(null);
+  const productsRef = useRef<HTMLElement>(null);
   const [, params] = useRoute("/event/:id");
-  const [, setLocation] = useLocation();
-  const id = params?.id;
-  const [animateItems, setAnimateItems] = useState(false);
+  const id = Number(params?.id);
+  const [stallFilter, setStallFilter] = useState("all");
 
-  useEffect(() => {
-    setAnimateItems(true);
-  }, []);
-
-  const { data: event, isLoading: loadingEvent } = useQuery<Event>({
+  const { data: event, isLoading: loadingEvent, isError } = useQuery<Event>({
     queryKey: [`/api/events/${id}`],
-    enabled: !!id,
+    enabled: Number.isInteger(id),
   });
-
-  const { data: stalls, isLoading: loadingStalls } = useQuery<
-    StallWithProducts[]
-  >({
+  const { data: rawStalls, isLoading: loadingStalls } = useQuery<StallWithProducts[]>({
     queryKey: [`/api/events/${id}/stalls`],
-    enabled: !!id,
+    enabled: Number.isInteger(id),
   });
+  const { data: allEvents } = useQuery<Event[]>({ queryKey: ["/api/events"] });
+  const { data: allStalls } = useQuery<Stall[]>({ queryKey: ["/api/stalls"] });
 
-  const dateFormatter = useMemo(
+  const ready = !loadingEvent && !loadingStalls;
+  usePageMotion(rootRef, ready && !!event);
+
+  const stalls = useMemo(() => publicStalls(rawStalls), [rawStalls]);
+  const stallsWithProducts = stalls.filter((s) => s.products.length > 0);
+  const products = useMemo(
     () =>
-      new Intl.DateTimeFormat("en-US", {
-        year: "numeric",
-        month: "long",
-        day: "numeric",
-      }),
-    [],
+      stalls
+        .filter((s) => stallFilter === "all" || String(s.id) === stallFilter)
+        .flatMap((s) => s.products.map((p) => ({ product: p, stall: s })))
+        // In stock first, then as the vendor listed them.
+        .sort((a, b) => Number(b.product.stock > 0) - Number(a.product.stock > 0)),
+    [stalls, stallFilter]
   );
+  const productCount = stalls.reduce((n, s) => n + s.products.length, 0);
 
-  const formatDate = (date?: string | Date | null) =>
-    date ? dateFormatter.format(new Date(date)) : "Date not available";
+  const related = useMemo(() => {
+    if (!event) return [];
+    const others = (allEvents ?? []).filter((e) => isPublic(e) && e.id !== event.id);
+    // Same kind of event first, then open before ended.
+    return others
+      .sort((a, b) =>
+        Number(b.eventCategory === event.eventCategory) - Number(a.eventCategory === event.eventCategory) ||
+        byOpenThenRecent(a, b)
+      )
+      .slice(0, 3);
+  }, [allEvents, event]);
 
-  const openProductPage = (productId: number) => {
-    setLocation(`/products/${productId}`);
-  };
-
-  const handleProductCardKeyDown = (
-    event: KeyboardEvent<HTMLElement>,
-    productId: number,
-  ) => {
-    if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      openProductPage(productId);
+  const stallCounts = useMemo(() => {
+    const counts = new Map<number, number>();
+    for (const s of allStalls ?? []) {
+      if (s.approved && !s.archived) counts.set(s.eventId, (counts.get(s.eventId) ?? 0) + 1);
     }
+    return counts;
+  }, [allStalls]);
+
+  const showStall = (stallId: number) => {
+    setStallFilter(String(stallId));
+    productsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
 
-  if (loadingEvent || loadingStalls) {
+  if (!ready) {
     return (
-      <div className="flex min-h-screen items-center justify-center">
-        <Loader2 className="h-12 w-12 animate-spin text-primaryGreen" />
+      <div className="tgn">
+        <section className="detail">
+          <div className="tgn-container">
+            <p className="listing__count" role="status">Loading event…</p>
+          </div>
+        </section>
       </div>
     );
   }
-    if (!event || !event.approved) {
-      return <NotFound />;
-    }
 
-  const eventImage = event?.imageUrl || DEFAULT_IMAGES.EVENT;
-  const eventCoverImage = new URL(event?.coverImageUrl || DEFAULT_IMAGES.EVENT , import.meta.url).href;
+  if (isError || !event || !isPublic(event)) return (
+      <NotFoundContent
+        title="We couldn’t find that event"
+        lead="It may have ended, moved or not be open yet. Have a look at what’s on instead."
+      />
+    );
+
+  const badge = heroBadge(event);
+  const where = [event.location, event.city].filter(Boolean).join(", ");
 
   return (
-    <div className="min-h-screen bg-white">
-      <section className="relative overflow-visible bg-zinc-950">
-        <div className="absolute inset-0 overflow-hidden">
-          <div
-            className="absolute inset-0 scale-105 bg-cover bg-center"
-            style={{ backgroundImage: `url(${eventCoverImage})` }}
-          />
-          <div className="absolute inset-0 bg-black/55" />
-          <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/45 to-black/10" />
+    <div className="tgn" ref={rootRef}>
+      <section className="detail" aria-labelledby="page-title">
+        <div className="tgn-container">
+          <nav className="breadcrumbs" aria-label="Breadcrumb">
+            <ol className="breadcrumbs__list">
+              <li><Link href="/">Home</Link></li>
+              <li><Link href="/events">Events</Link></li>
+              <li aria-current="page">{event.name}</li>
+            </ol>
+          </nav>
+
+          <div className="event-hero">
+            <div className="event-hero__body">
+              <span className={`media-badge media-badge--static media-badge--${badge.tone}`}>{badge.text}</span>
+              <h1 className="event-hero__title" id="page-title">{event.name}</h1>
+              <p className="event-hero__text">{event.description}</p>
+              <div className="event-hero__actions">
+                <a className="btn-tgn btn-tgn--orange" href="#event-products">
+                  Shop this event <i className="fa-solid fa-arrow-right btn-tgn__icon" aria-hidden="true" />
+                </a>
+                <a className="btn-tgn btn-tgn--ghost-light" href="#event-plan">Plan your visit</a>
+              </div>
+            </div>
+            <div className="event-hero__media">
+              <img
+                src={event.coverImageUrl || event.imageUrl}
+                width={650}
+                height={580}
+                alt=""
+                onError={showFallback}
+              />
+            </div>
+          </div>
+
+          <dl className="facts">
+            <div className="facts__item">
+              <span className="feature-card__icon"><i className="fa-solid fa-calendar-days" aria-hidden="true" /></span>
+              <div><dt>When</dt><dd>{whenText(event)}</dd></div>
+            </div>
+            <div className="facts__item">
+              <span className="feature-card__icon"><i className="fa-solid fa-location-dot" aria-hidden="true" /></span>
+              <div><dt>Where</dt><dd>{where}</dd></div>
+            </div>
+            <div className="facts__item">
+              <span className="feature-card__icon"><i className="fa-solid fa-store" aria-hidden="true" /></span>
+              <div><dt>Stalls</dt><dd>{stalls.length} {stalls.length === 1 ? "stall" : "stalls"}</dd></div>
+            </div>
+            <div className="facts__item">
+              <span className="feature-card__icon"><i className="fa-solid fa-bag-shopping" aria-hidden="true" /></span>
+              <div><dt>Grabs</dt><dd>{productCount} {productCount === 1 ? "item" : "items"} to pre-order</dd></div>
+            </div>
+          </dl>
+
+          <Offers eventId={event.id} />
         </div>
+      </section>
 
-        <div className="relative mx-auto max-w-7xl px-4 sm:px-6 lg:px-10">
-          <div className="grid min-h-[300px] items-end gap-6 pb-0 pt-20 sm:min-h-[330px] lg:grid-cols-[220px_minmax(0,1fr)] lg:pt-24">
-            <div className="relative z-20 order-2 -mb-28 w-44 sm:w-56 lg:order-1 lg:-mb-36 lg:w-[220px]">
-              <div className="overflow-hidden border-4 border-white bg-white">
-                <img
-                  src={eventImage}
-                  alt={event?.name || "Event poster"}
-                  className="aspect-[2/3] w-full object-cover"
-                />
-              </div>
-            </div>
+      <section className="section section--tight" id="event-products" ref={productsRef} aria-labelledby="ep-title">
+        <div className="tgn-container">
+          <div className="section-head">
+            <span className="eyebrow eyebrow--orange" data-reveal>Order ahead</span>
+            <h2 className="section-title section-head__title" id="ep-title" data-split>From the stalls</h2>
+          </div>
 
-            <div className="order-1 max-w-3xl pb-8 text-white lg:order-2 lg:pb-10">
-              <p className="mb-3 text-[13px] font-semibold uppercase tracking-wide text-white/80">
-                Event #{event?.id}
+          {!isOpen(event) && productCount > 0 && (
+            <p className="tgn-notice" role="note">
+              <i className="fa-solid fa-circle-info" aria-hidden="true" /> This event has ended. Check with the stall
+              before ordering for collection.
+            </p>
+          )}
+
+          {stallsWithProducts.length > 1 && (
+            <div className="listing__meta">
+              <ChipScroller
+                label="Filter by stall"
+                value={stallFilter}
+                onChange={setStallFilter}
+                chips={[
+                  { value: "all", label: "All stalls" },
+                  ...stallsWithProducts.map((s) => ({ value: String(s.id), label: s.name })),
+                ]}
+              />
+              <p className="listing__count" role="status">
+                {products.length} {products.length === 1 ? "item" : "items"}
               </p>
-
-              <h1 className="max-w-3xl text-3xl font-bold leading-tight tracking-normal sm:text-4xl lg:text-[38px]">
-                {event?.name}
-              </h1>
-
-              <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px] font-medium uppercase tracking-wide text-white/85">
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-green-600 border border-green-500 px-2 py-1 leading-none text-white">
-                  <CheckCircle2 className="h-3.5 w-3.5 text-sky-200" />
-                  {event?.approved ? "Approved" : "Pending"}
-                </span>
-                <span className="rounded-full border border-white/65 px-3 py-1 leading-none text-white">
-                  {event?.archived ? "Archived" : "Active"}
-                </span>
-              </div>
-
-              <div className="mt-5 flex flex-wrap items-center gap-x-5 gap-y-3 text-sm font-medium text-white/90">
-                <span className="inline-flex items-center gap-2">
-                  <CalendarDays className="h-4 w-4 text-sky-200" />
-                  {formatDate(event?.startDate)} - {formatDate(event?.endDate)}
-                </span>
-                <span className="inline-flex items-center gap-2">
-                  <MapPin className="h-4 w-4 text-sky-200" />
-                  {event?.location},{" "}
-                  {event?.city || event?.location || "Location not available"}
-                </span>
-              </div>
             </div>
+          )}
+
+          {products.length > 0 ? (
+            <div className="listing__grid listing__grid--products">
+              {products.map(({ product, stall }) => (
+                <ProductCard
+                  key={product.id}
+                  product={product}
+                  stall={{ name: stall.location ? `${stall.name} · ${stall.location}` : stall.name }}
+                />
+              ))}
+            </div>
+          ) : (
+            <div className="empty-state">
+              <h3 className="empty-state__title">Stall menus open soon</h3>
+              <p>Products for this event aren’t online yet. Join the drop list below and we’ll tell you when they are.</p>
+              <Link className="btn-tgn btn-tgn--navy" href="/products">Browse all grabs</Link>
+            </div>
+          )}
+        </div>
+      </section>
+
+      <section className="section section--sky" id="event-plan" aria-labelledby="plan-title">
+        <div className="tgn-container split">
+          <div>
+            <div className="section-head">
+              <span className="eyebrow" data-reveal>Inside the event</span>
+              <h2 className="section-title section-head__title" id="plan-title" data-split>What you’ll find</h2>
+            </div>
+            {stalls.length > 0 ? (
+              <ul className="zone-list">
+                {stalls.map((s) => (
+                  <li className="zone-list__item" key={s.id}>
+                    <span>
+                      {s.products.length > 0 ? (
+                        <button className="tgn-zone-link" type="button" onClick={() => showStall(s.id)}>
+                          {s.name}
+                        </button>
+                      ) : (
+                        s.name
+                      )}
+                      {s.location && <span className="tgn-zone-meta">{s.location}</span>}
+                    </span>
+                    <strong>
+                      {s.products.length} {s.products.length === 1 ? "item" : "items"}
+                    </strong>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p>Stalls for this event will be listed here once vendors sign up.</p>
+            )}
+          </div>
+          <div>
+            <div className="section-head">
+              <span className="eyebrow" data-reveal>Plan your visit</span>
+              <h2 className="section-title section-head__title" data-split>Before you go</h2>
+            </div>
+            <ul className="check-list" data-reveal>
+              <li><i className="fa-solid fa-check" aria-hidden="true" /> Order and pay online before you travel</li>
+              <li><i className="fa-solid fa-check" aria-hidden="true" /> Wait for the “order packed” alert</li>
+              <li><i className="fa-solid fa-check" aria-hidden="true" /> Have your pickup pass open at the counter</li>
+              <li><i className="fa-solid fa-check" aria-hidden="true" /> Check the venue’s entry rules and opening times</li>
+            </ul>
           </div>
         </div>
       </section>
 
-      <main className="mx-auto max-w-7xl px-4 pb-16 pt-32 sm:px-6 sm:pt-36 lg:px-10 lg:pt-12">
-        <div className="space-y-10">
-          <section className="grid gap-6 lg:grid-cols-[220px_minmax(0,1fr)]">
-            <div className="hidden lg:block" aria-hidden="true" />
-            <div className="bg-white">
-              <div className="mb-5 flex items-center gap-4">
-                <h2 className="text-sm font-bold uppercase tracking-wide text-zinc-900">
-                  Synopsis
-                </h2>
-              </div>
-              <p className="text-base text-zinc-700 max-w-3xl">
-                {event?.description}
-              </p>
+      {related.length > 0 && (
+        <section className="section" aria-labelledby="more-title">
+          <div className="tgn-container">
+            <div className="section-head">
+              <span className="eyebrow" data-reveal>Keep exploring</span>
+              <h2 className="section-title section-head__title" id="more-title" data-split>More events</h2>
             </div>
-          </section>
-
-          <section
-            className={`transition-all duration-700 ${
-              animateItems
-                ? "translate-y-0 opacity-100"
-                : "translate-y-10 opacity-0"
-            }`}
-          >
-            <EventCoupons eventId={id || ""} />
-          </section>
-
-          <section className="space-y-8">
-            {stalls?.length ? (
-              stalls.map((stall, stallIndex) => {
-                const approvedProducts =
-                  stall.products?.filter((product) => product.approved) || [];
-
-                return (
-                  <article
-                    key={stall.id}
-                    className={`bg-white transition-all duration-700 ${
-                      animateItems
-                        ? "translate-y-0 opacity-100"
-                        : "translate-y-10 opacity-0"
-                    }`}
-                    style={{
-                      transitionDelay: `${300 + stallIndex * 100}ms`,
-                    }}
-                  >
-                    <header className="p-5">
-                      <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
-                        <div>
-                          <div className="flex items-start gap-4">
-                            {/* image placeholder */}
-                            <div className="w-24 h-24 p-1 border rounded-lg">
-                              <img className="w-full h-full object-cover"  src={stall.imageUrl || DEFAULT_IMAGES.STALL} alt="" />
-                            </div>
-
-                            <div>
-                              <h2 className="text-2xl font-semibold text-zinc-900">
-                                {stall.name}
-                              </h2>
-
-                              <div className="flex gap-2 my-2">
-                                <p className="inline-flex items-center rounded-md bg-blue-100 px-2 py-1 text-xs font-medium text-blue-700 inset-ring inset-ring-green-600/20">
-                                  <Store className="h-4 w-4 mr-1" />
-                                  Stall No: {stall.id}
-                                </p>
-
-                                <p className="inline-flex items-center rounded-md bg-white px-2 py-1 text-xs font-medium border border-slate-200 text-slate-600">
-                                  <MapPin className="h-4 w-4 mr-1" />
-                                  {stall.location}
-                                </p>
-                              </div>
-
-                              <p className="max-w-lg text-sm leading-6 text-zinc-600">
-                                {stall.description}
-                              </p>
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    </header>
-
-                    <div className="p-5">
-                      {approvedProducts.length === 0 ? (
-                        <p className="text-sm text-muted-foreground">
-                          No approved products available for this stall.
-                        </p>
-                      ) : (
-                        <Carousel
-                          opts={{
-                            align: "start",
-                            containScroll: "trimSnaps",
-                          }}
-                          className="relative"
-                        >
-                          <CarouselContent>
-                            {approvedProducts.map((product, productIndex) => (
-                              <CarouselItem
-                                key={product.id}
-                                className="basis-[86%] sm:basis-1/2 lg:basis-1/3 xl:basis-1/4"
-                              >
-                                <article
-                                  role="link"
-                                  tabIndex={0}
-                                  aria-label={`View ${product.name}`}
-                                  onClick={() => openProductPage(product.id)}
-                                  onKeyDown={(event) =>
-                                    handleProductCardKeyDown(event, product.id)
-                                  }
-                                  className={`group flex h-full cursor-pointer rounded-lg flex-col overflow-hidden bg-white transition-[opacity,transform] duration-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2 ${
-                                    animateItems
-                                      ? "translate-y-0 opacity-100"
-                                      : "translate-y-10 opacity-0"
-                                  }`}
-                                >
-                                  <div className="relative aspect-4/5 overflow-hidden">
-                                    <img
-                                      src={
-                                        product.imageUrl ||
-                                        DEFAULT_IMAGES.PRODUCT
-                                      }
-                                      alt={product.name}
-                                      className="h-full object-cover transition"
-                                    />
-
-                                    <div className="absolute top-0 right-0 p-4">
-                                      <span className="inline-flex items-center rounded-md bg-white px-2 py-1 text-xs font-medium text-blue-600 inset-ring inset-ring-yellow-600/20">
-                                        <Ticket className="h-4 w-4 mr-1" />
-                                        {product.stock > 0
-                                          ? `${product.stock} left`
-                                          : "Sold out"}
-                                      </span>
-                                    </div>
-                                  </div>
-
-                                  <div className="flex flex-1 flex-col">
-                                    <div className="p-4 border-x">
-                                      <h3 className="line-clamp-1 text-base font-semibold leading-snug text-zinc-900">
-                                        {product.name}
-                                      </h3>
-                                      <div className="flex items-center justify-between gap-3">
-                                        <span className="text-base font-medium text-zinc-900">
-                                          ${(product.price / 100).toFixed(2)}
-                                        </span>
-                                      </div>
-                                    </div>
-
-                                    <div className="mt-auto">
-                                      <div className="flex items-center">
-                                        <Button
-                                          className="inline-flex flex-1 items-center justify-center rounded-t-none rounded-b-lg bg-blue-600 px-5  text-sm font-semibold text-white transition hover:bg-blue-600"
-                                          onClick={(event) => {
-                                            event.stopPropagation();
-                                            addToCart.mutate({
-                                              productId: product.id,
-                                              quantity: 1,
-                                            });
-                                          }}
-                                          disabled={
-                                            addToCart.isPending ||
-                                            product.stock === 0
-                                          }
-                                        >
-                                          {addToCart.isPending ? (
-                                            <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                                          ) : (
-                                            <ShoppingCart className="mr-2 h-4 w-4" />
-                                          )}
-                                          {product.stock === 0
-                                            ? "Sold Out"
-                                            : "Grab It"}
-                                        </Button>
-                                      </div>
-                                    </div>
-                                  </div>
-                                </article>
-                              </CarouselItem>
-                            ))}
-                          </CarouselContent>
-
-                          {approvedProducts.length > 1 && (
-                            <>
-                              <CarouselPrevious className="-left-4 z-10 h-8 w-8 border-zinc-200 bg-white text-zinc-900 shadow-sm hover:bg-slate-100 disabled:opacity-30" />
-                              <CarouselNext className="-right-4 z-10 h-8 w-8 border-zinc-200 bg-white text-zinc-900 shadow-sm hover:bg-slate-100 disabled:opacity-30" />
-                            </>
-                          )}
-                        </Carousel>
-                      )}
-                    </div>
-                  </article>
-                );
-              })
-            ) : (
-              <div className="bg-white p-6 text-sm text-muted-foreground shadow-sm ring-1 ring-zinc-200">
-                No stalls are available for this event yet.
-              </div>
-            )}
-          </section>
-        </div>
-      </main>
+            <div className="listing__grid listing__grid--events">
+              {related.map((e) => (
+                <EventCard key={e.id} event={e} stalls={stallCounts.get(e.id) ?? 0} headingLevel={3} />
+              ))}
+            </div>
+          </div>
+        </section>
+      )}
     </div>
   );
 }

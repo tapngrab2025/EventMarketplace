@@ -35,6 +35,12 @@ import {
   InsertCoupon,
   OrderItem,
   UpdateOrder,
+  vendorApplications,
+  contactMessages,
+  ContactMessage,
+  InsertContactMessage,
+  VendorApplication,
+  InsertVendorApplication,
 } from "@shared/schema";
 import { db, pool } from "./db";
 import { eq, ne, and, gte, lte, lt, sql, like, ilike, or, between, inArray, count, asc, desc } from "drizzle-orm";
@@ -104,11 +110,11 @@ export class DatabaseStorage implements IStorage {
     user: Partial<User>,
     userProfile: Partial<Profile>
   ): Promise<[User | undefined, Profile | undefined]> {
-    // Update user data
-    const [updated] = await db.update(users)
-      .set(user)
-      .where(eq(users.id, id))
-      .returning();
+    // Update user data (skipped when nothing on the user row changes, which Drizzle rejects)
+    const userChanges = Object.fromEntries(Object.entries(user).filter(([, v]) => v !== undefined));
+    const [updated] = Object.keys(userChanges).length
+      ? await db.update(users).set(userChanges).where(eq(users.id, id)).returning()
+      : await db.select().from(users).where(eq(users.id, id));
 
     // Check if profile exists
     const [existingProfile] = await db.select()
@@ -570,6 +576,8 @@ export class DatabaseStorage implements IStorage {
         dispatchStock: products.dispatchStock,
         stallId: products.stallId,
         approved: products.approved,
+        archived: products.archived,
+        featured: products.featured,
         category: products.category,
         stall: {
           id: stalls.id,
@@ -579,6 +587,8 @@ export class DatabaseStorage implements IStorage {
           imageUrl: stalls.imageUrl,
           vendorId: stalls.vendorId,
           eventId: stalls.eventId,
+          approved: stalls.approved,
+          archived: stalls.archived,
         },
         event: {
           id: events.id,
@@ -587,6 +597,11 @@ export class DatabaseStorage implements IStorage {
           startDate: events.startDate,
           endDate: events.endDate,
           imageUrl: events.imageUrl,
+          coverImageUrl: events.coverImageUrl,
+          location: events.location,
+          city: events.city,
+          approved: events.approved,
+          archived: events.archived,
         },
       })
       .from(products)
@@ -1180,6 +1195,86 @@ export class DatabaseStorage implements IStorage {
       .orderBy(desc(orders.createdAt));
   }
 
+  /**
+   * A customer's orders for the account page, newest first, each split by stall with the
+   * stall's items, event and pickup status.
+   */
+  async getUserOrderDetails(userId: number) {
+    const rows = await db
+      .select({
+        orderId: orders.id,
+        total: orders.total,
+        status: orders.status,
+        paymentMethod: orders.paymentMethod,
+        createdAt: orders.createdAt,
+        itemId: orderItems.id,
+        quantity: orderItems.quantity,
+        price: orderItems.price,
+        productId: products.id,
+        productName: products.name,
+        imageUrl: products.imageUrl,
+        stallId: stalls.id,
+        stallName: stalls.name,
+        stallLocation: stalls.location,
+        eventId: events.id,
+        eventName: events.name,
+        eventLocation: events.location,
+        eventCity: events.city,
+        eventStart: events.startDate,
+        eventEnd: events.endDate,
+        pickupStatus: orderDeliveryStatus.status,
+      })
+      .from(orders)
+      .innerJoin(orderItems, eq(orderItems.orderId, orders.id))
+      .leftJoin(products, eq(products.id, orderItems.productId))
+      .leftJoin(stalls, eq(stalls.id, products.stallId))
+      .leftJoin(events, eq(events.id, stalls.eventId))
+      .leftJoin(
+        orderDeliveryStatus,
+        and(eq(orderDeliveryStatus.orderId, orders.id), eq(orderDeliveryStatus.stallId, stalls.id)),
+      )
+      .where(eq(orders.user_id, userId))
+      .orderBy(desc(orders.createdAt), asc(orderItems.id));
+
+    type StallGroup = {
+      stall: { id: number | null; name: string | null; location: string | null };
+      event: { id: number; name: string; location: string; city: string | null; startDate: Date; endDate: Date } | null;
+      pickupStatus: "pending" | "ready" | "delivered" | null;
+      items: { id: number; productId: number | null; name: string | null; imageUrl: string | null; quantity: number; price: number }[];
+    };
+    type OrderGroup = {
+      id: number;
+      total: number;
+      status: string;
+      paymentMethod: string;
+      createdAt: Date | null;
+      stalls: StallGroup[];
+    };
+
+    const byOrder = new Map<number, OrderGroup>();
+    for (const r of rows) {
+      let order = byOrder.get(r.orderId);
+      if (!order) {
+        order = { id: r.orderId, total: r.total, status: r.status, paymentMethod: r.paymentMethod, createdAt: r.createdAt, stalls: [] };
+        byOrder.set(r.orderId, order);
+      }
+      let group = order.stalls.find((g) => g.stall.id === r.stallId);
+      if (!group) {
+        group = {
+          stall: { id: r.stallId, name: r.stallName, location: r.stallLocation },
+          event: r.eventId
+            ? { id: r.eventId, name: r.eventName!, location: r.eventLocation!, city: r.eventCity, startDate: r.eventStart!, endDate: r.eventEnd! }
+            : null,
+          pickupStatus: r.pickupStatus,
+          items: [],
+        };
+        order.stalls.push(group);
+      }
+      group.items.push({ id: r.itemId, productId: r.productId, name: r.productName, imageUrl: r.imageUrl, quantity: r.quantity, price: r.price });
+    }
+    return Array.from(byOrder.values());
+  }
+
   async getOrder(order_id: number): Promise<Order[]> {
     const orderWithItems = await db
       .select({
@@ -1551,6 +1646,30 @@ export class DatabaseStorage implements IStorage {
       byStall,
       byDay,
     };
+  }
+
+  async createVendorApplication(data: InsertVendorApplication & { userId?: number | null }): Promise<VendorApplication> {
+    const [row] = await db
+      .insert(vendorApplications)
+      .values({ ...data, eventId: data.eventId ?? null, note: data.note || null, userId: data.userId ?? null })
+      .returning();
+    return row;
+  }
+
+  async createContactMessage(data: InsertContactMessage & { userId?: number | null }): Promise<ContactMessage> {
+    const [row] = await db
+      .insert(contactMessages)
+      .values({ ...data, orderNumber: data.orderNumber || null, userId: data.userId ?? null })
+      .returning();
+    return row;
+  }
+
+  async getContactMessages(): Promise<ContactMessage[]> {
+    return await db.select().from(contactMessages).orderBy(desc(contactMessages.createdAt));
+  }
+
+  async getVendorApplications(): Promise<VendorApplication[]> {
+    return await db.select().from(vendorApplications).orderBy(desc(vendorApplications.createdAt));
   }
 
   async createSubscriber(email: string): Promise<Subscriber[] | any> {

@@ -1,0 +1,6 @@
+/* Tap Grab Now public-site styles. Import once from the public layout; every rule is scoped
+   under .tgn so the Tailwind dashboards are unaffected. */
+@import "./fontawesome/css/all.min.css";
+@import "./style.css";
+@import "./base.css";
+@import "./mediaqueries.css";

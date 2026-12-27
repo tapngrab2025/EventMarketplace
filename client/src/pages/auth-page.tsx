@@ -182,6 +182,9 @@ function getPostLoginHref(role?: string) {
   if (role === "vendor") return "/vendor";
   if (role === "organizer") return "/organizer";
 
+  // ?next=/checkout sends customers back where they were. Only same-site paths are allowed.
+  const next = new URLSearchParams(window.location.search).get("next");
+  if (next && next.startsWith("/") && !next.startsWith("//") && !next.startsWith("/\\")) return next;
   return "/";
 }
 

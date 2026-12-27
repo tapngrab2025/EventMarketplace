@@ -163,6 +163,57 @@ export const subscribers = pgTable("subscribers", {
   createdAt: timestamp("created_at").defaultNow(),
 });
 
+/** "Apply for a stall" requests from the Sell with us page. */
+export const vendorApplications = pgTable("vendor_applications", {
+  id: serial("id").primaryKey(),
+  name: text("name").notNull(),
+  businessName: text("business_name").notNull(),
+  email: text("email").notNull(),
+  phone: text("phone").notNull(),
+  category: text("category", { enum: ["books", "food", "craft", "tech", "other"] }).notNull(),
+  eventId: integer("event_id").references(() => events.id),
+  note: text("note"),
+  userId: integer("user_id").references(() => users.id),
+  status: text("status", { enum: ["new", "contacted", "approved", "declined"] }).notNull().default("new"),
+  createdAt: timestamp("created_at").defaultNow(),
+});
+
+export const insertVendorApplicationSchema = z.object({
+  name: z.string({ required_error: "Please enter your name." }).trim().min(1, "Please enter your name.").max(120),
+  businessName: z.string({ required_error: "Please enter your business name." }).trim().min(1, "Please enter your business name.").max(160),
+  email: z.string({ required_error: "Enter a valid email address." }).trim().toLowerCase().email("Enter a valid email address.").max(200),
+  phone: z.string({ required_error: "Enter a valid mobile number." }).trim().regex(/^[0-9+ ()-]{9,17}$/, "Enter a valid mobile number."),
+  category: z.enum(["books", "food", "craft", "tech", "other"], { message: "Choose what you sell." }),
+  eventId: z.number().int().positive().nullable().optional(),
+  note: z.string().trim().max(2000).nullable().optional(),
+});
+export type VendorApplication = typeof vendorApplications.$inferSelect;
+export type InsertVendorApplication = z.infer<typeof insertVendorApplicationSchema>;
+
+/** Messages from the Contact page. */
+export const contactTopics = ["order", "refund", "account", "vendor", "event", "other"] as const;
+export const contactMessages = pgTable("contact_messages", {
+  id: serial("id").primaryKey(),
+  name: text("name").notNull(),
+  email: text("email").notNull(),
+  topic: text("topic", { enum: contactTopics }).notNull(),
+  orderNumber: text("order_number"),
+  message: text("message").notNull(),
+  userId: integer("user_id").references(() => users.id),
+  status: text("status", { enum: ["new", "answered", "closed"] }).notNull().default("new"),
+  createdAt: timestamp("created_at").defaultNow(),
+});
+
+export const insertContactMessageSchema = z.object({
+  name: z.string({ required_error: "Please enter your name." }).trim().min(1, "Please enter your name.").max(120),
+  email: z.string({ required_error: "Enter a valid email address." }).trim().toLowerCase().email("Enter a valid email address.").max(200),
+  topic: z.enum(contactTopics, { message: "Choose a topic." }),
+  orderNumber: z.string().trim().max(40).nullable().optional(),
+  message: z.string({ required_error: "Tell us how we can help." }).trim().min(1, "Tell us how we can help.").max(5000),
+});
+export type ContactMessage = typeof contactMessages.$inferSelect;
+export type InsertContactMessage = z.infer<typeof insertContactMessageSchema>;
+
 // Create the insert schemas with proper validation
 // Update the insertUserSchema to include the new fields
 export const insertUserSchema = createInsertSchema(users).pick({
