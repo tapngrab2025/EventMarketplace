@@ -39,6 +39,7 @@ import TermsPage from "@/pages/terms-page";
 import PrivacyPage from "@/pages/privacy-page";
 import CheckoutPage from "@/pages/checkout-page";
 import AdminArchives from "./pages/admin-archives";
+import AdminApplications from "./pages/admin-applications";
 import FeaturedProductManager from "./components/admin/FeaturedProductManager";
 
 function Router() {
@@ -205,6 +206,15 @@ function Router() {
         component={() => (
           <AdminLayout>
             <FeaturedProductManager />
+          </AdminLayout>
+        )}
+        roles={["admin"]}
+      />
+      <ProtectedRoute
+        path="/admin/applications"
+        component={() => (
+          <AdminLayout>
+            <AdminApplications />
           </AdminLayout>
         )}
         roles={["admin"]}

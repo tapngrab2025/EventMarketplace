@@ -2,6 +2,7 @@ import { ReactNode, useState } from "react";
 import { Link, useLocation } from "wouter";
 import {
   Archive,
+  ClipboardList,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -43,6 +44,11 @@ const adminNavItems: AdminNavItem[] = [
     label: "User Management",
     href: "/users",
     icon: Users,
+  },
+  {
+    label: "Stall Applications",
+    href: "/admin/applications",
+    icon: ClipboardList,
   },
   {
     label: "Archived Items",

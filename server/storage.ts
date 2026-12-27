@@ -1672,6 +1672,90 @@ export class DatabaseStorage implements IStorage {
     return await db.select().from(vendorApplications).orderBy(desc(vendorApplications.createdAt));
   }
 
+  /** Emails were not always saved lowercased, so compare without case. */
+  async findUserByEmailInsensitive(email: string): Promise<User | undefined> {
+    const [user] = await db
+      .select()
+      .from(users)
+      .where(sql`lower(${users.email}) = ${email.trim().toLowerCase()}`)
+      .limit(1);
+    return user;
+  }
+
+  /** An application from this email that is still waiting (new or contacted), if any. */
+  async findOpenVendorApplication(email: string): Promise<VendorApplication | undefined> {
+    const [row] = await db
+      .select()
+      .from(vendorApplications)
+      .where(
+        and(
+          sql`lower(${vendorApplications.email}) = ${email.trim().toLowerCase()}`,
+          inArray(vendorApplications.status, ["new", "contacted"]),
+        ),
+      )
+      .orderBy(desc(vendorApplications.createdAt))
+      .limit(1);
+    return row;
+  }
+
+  async getVendorApplication(id: number): Promise<VendorApplication | undefined> {
+    const [row] = await db.select().from(vendorApplications).where(eq(vendorApplications.id, id));
+    return row;
+  }
+
+  async updateVendorApplication(
+    id: number,
+    data: Partial<Pick<VendorApplication, "status" | "userId">>,
+  ): Promise<VendorApplication | undefined> {
+    const [row] = await db.update(vendorApplications).set(data).where(eq(vendorApplications.id, id)).returning();
+    return row;
+  }
+
+  /**
+   * The account an application belongs to: the user who was logged in when applying,
+   * otherwise the user whose email matches.
+   */
+  async findApplicantAccount(application: Pick<VendorApplication, "userId" | "email">): Promise<User | undefined> {
+    if (application.userId) {
+      const [user] = await db.select().from(users).where(eq(users.id, application.userId));
+      if (user) return user;
+    }
+    return this.findUserByEmailInsensitive(application.email);
+  }
+
+  /** Applications for the admin screen, each with its event name and matching account. */
+  async getVendorApplicationsForAdmin() {
+    const rows = await db
+      .select({ application: vendorApplications, eventName: events.name })
+      .from(vendorApplications)
+      .leftJoin(events, eq(vendorApplications.eventId, events.id))
+      .orderBy(desc(vendorApplications.createdAt));
+    if (!rows.length) return [];
+
+    const ids = Array.from(new Set(rows.map((r) => r.application.userId).filter((id): id is number => !!id)));
+    const emails = Array.from(new Set(rows.map((r) => r.application.email.toLowerCase())));
+    const accounts = await db
+      .select({ id: users.id, username: users.username, email: users.email, role: users.role, status: users.status })
+      .from(users)
+      .where(
+        or(
+          ids.length ? inArray(users.id, ids) : sql`false`,
+          inArray(sql<string>`lower(${users.email})`, emails),
+        ),
+      );
+    const byId = new Map(accounts.map((a) => [a.id, a]));
+    const byEmail = new Map(accounts.map((a) => [a.email.toLowerCase(), a]));
+
+    return rows.map(({ application, eventName }) => ({
+      ...application,
+      eventName,
+      account:
+        (application.userId ? byId.get(application.userId) : undefined) ??
+        byEmail.get(application.email.toLowerCase()) ??
+        null,
+    }));
+  }
+
   async createSubscriber(email: string): Promise<Subscriber[] | any> {
     const existingSubscriber = await db
       .select()

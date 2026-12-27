@@ -828,6 +828,29 @@ export async function registerRoutes(app: Express): Promise<Server> {
       return res.status(400).json({ message: parsed.error.issues[0]?.message ?? "Please check the form." });
     }
     try {
+      // Already selling or organising with us? Point them to their dashboard instead.
+      const SELLER_ROLES = ["vendor", "organizer", "admin"];
+      if (req.user && SELLER_ROLES.includes(req.user.role)) {
+        return res.status(409).json({
+          message: "Your account already has dashboard access. Add a stall from your dashboard instead.",
+        });
+      }
+      const existing = await storage.findUserByEmailInsensitive(parsed.data.email);
+      if (existing && SELLER_ROLES.includes(existing.role)) {
+        return res.status(409).json({
+          message: "This email already belongs to a vendor or organiser account. Log in to your dashboard instead.",
+        });
+      }
+      const open = await storage.findOpenVendorApplication(parsed.data.email);
+      if (open) {
+        const sent = open.createdAt
+          ? ` on ${open.createdAt.toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })}`
+          : "";
+        return res.status(409).json({
+          message: `We already have your application${sent}. We’ll be in touch soon.`,
+        });
+      }
+
       const application = await storage.createVendorApplication({ ...parsed.data, userId: req.user?.id ?? null });
       applicationLimit.record(ip);
       res.status(201).json({ id: application.id });
@@ -866,7 +889,56 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.get("/api/vendor-applications", async (req, res) => {
     if (!req.isAuthenticated() || req.user.role !== "admin") return res.sendStatus(403);
-    res.json(await storage.getVendorApplications());
+    res.json(await storage.getVendorApplicationsForAdmin());
+  });
+
+  // Admin: mark an application contacted, declined or back to new. Approving happens by
+  // granting access below, so the account and the application always agree.
+  app.patch("/api/vendor-applications/:id/status", async (req, res) => {
+    if (!req.isAuthenticated() || req.user.role !== "admin") return res.sendStatus(403);
+    const id = Number(req.params.id);
+    const status = req.body?.status;
+    if (!Number.isInteger(id) || !["new", "contacted", "declined"].includes(status)) {
+      return res.status(400).json({ message: "Invalid application or status." });
+    }
+    const updated = await storage.updateVendorApplication(id, { status });
+    if (!updated) return res.status(404).json({ message: "Application not found." });
+    res.json(updated);
+  });
+
+  // Admin: give the applicant's account vendor or organiser access and approve the application.
+  app.post("/api/vendor-applications/:id/grant", async (req, res) => {
+    if (!req.isAuthenticated() || req.user.role !== "admin") return res.sendStatus(403);
+    const id = Number(req.params.id);
+    const role = req.body?.role;
+    if (!Number.isInteger(id) || !["vendor", "organizer"].includes(role)) {
+      return res.status(400).json({ message: "Choose vendor or organiser access." });
+    }
+    try {
+      const application = await storage.getVendorApplication(id);
+      if (!application) return res.status(404).json({ message: "Application not found." });
+
+      const account = await storage.findApplicantAccount(application);
+      if (!account) {
+        return res.status(409).json({
+          message: `No account uses ${application.email} yet. Ask them to register with that email, then grant access.`,
+        });
+      }
+      if (account.role === "admin") {
+        return res.status(409).json({ message: "That account is an admin; its role wasn’t changed." });
+      }
+
+      const user = account.role === role ? account : await storage.updateUseRole(account.id, role);
+      if (!user) return res.status(404).json({ message: "Account not found." });
+      const updated = await storage.updateVendorApplication(id, { status: "approved", userId: user.id });
+      res.json({
+        application: updated,
+        account: { id: user.id, username: user.username, email: user.email, role: user.role, status: user.status },
+      });
+    } catch (error) {
+      console.error("Failed to grant access", error);
+      res.status(500).json({ message: "Couldn’t grant access. Please try again." });
+    }
   });
 
   app.post("/api/subscribers", async (req, res) => {
