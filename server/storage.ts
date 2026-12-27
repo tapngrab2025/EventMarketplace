@@ -35,9 +35,15 @@ import {
   InsertCoupon,
   OrderItem,
   UpdateOrder,
+  vendorApplications,
+  contactMessages,
+  ContactMessage,
+  InsertContactMessage,
+  VendorApplication,
+  InsertVendorApplication,
 } from "@shared/schema";
 import { db, pool } from "./db";
-import { eq, ne, and, gte, lte, sql, like, ilike, or, between, inArray, count } from "drizzle-orm";
+import { eq, ne, and, gte, lte, lt, sql, like, ilike, or, between, inArray, count, asc, desc } from "drizzle-orm";
 import session from "express-session";
 import connectPg from "connect-pg-simple";
 import { PgColumn } from "drizzle-orm/pg-core";
@@ -45,6 +51,9 @@ import fs from 'fs';
 import path from 'path';
 
 const PostgresSessionStore = connectPg(session);
+
+/** An order the customer can fix (empty cart, out of stock, bad coupon); the message is safe to show. */
+export class OrderValidationError extends Error {}
 
 function lower(column: PgColumn<any, any, any>): any {
   return sql`LOWER(${column})`;
@@ -101,11 +110,11 @@ export class DatabaseStorage implements IStorage {
     user: Partial<User>,
     userProfile: Partial<Profile>
   ): Promise<[User | undefined, Profile | undefined]> {
-    // Update user data
-    const [updated] = await db.update(users)
-      .set(user)
-      .where(eq(users.id, id))
-      .returning();
+    // Update user data (skipped when nothing on the user row changes, which Drizzle rejects)
+    const userChanges = Object.fromEntries(Object.entries(user).filter(([, v]) => v !== undefined));
+    const [updated] = Object.keys(userChanges).length
+      ? await db.update(users).set(userChanges).where(eq(users.id, id)).returning()
+      : await db.select().from(users).where(eq(users.id, id));
 
     // Check if profile exists
     const [existingProfile] = await db.select()
@@ -191,18 +200,19 @@ export class DatabaseStorage implements IStorage {
     sortOrder?: string
   ): Promise<{ events: Event[]; total: number }> {
     const offset = (page - 1) * pageSize;
-    let query = db.select().from(events).where(
-      and(eq(events.archived, false), eq(events.approved, true))
-    );
+
+    // Collect every filter and apply them together. Calling .where() twice in Drizzle replaces the
+    // earlier condition, which used to drop the approved/not-archived filter when searching.
+    const conditions = [eq(events.archived, false), eq(events.approved, true)];
 
     if (searchTerm) {
-      query = query.where(
+      conditions.push(
         or(
           ilike(events.name, `%${searchTerm}%`),
           ilike(events.location, `%${searchTerm}%`),
           ilike(events.city, `%${searchTerm}%`)
-        )
-      ) as any;
+        )!
+      );
     }
 
     if (startDate && endDate) {
@@ -210,45 +220,37 @@ export class DatabaseStorage implements IStorage {
       const end = new Date(endDate);
       start.setUTCHours(0, 0, 0, 0);
       end.setUTCHours(23, 59, 59, 999);
-      query = query.where(
+      conditions.push(
         or(
           between(events.startDate, start, end),
           between(events.endDate, start, end)
-        )
-      ) as any;
+        )!
+      );
     }
 
     if (sortBy === "week") {
       const now = new Date();
       const nextWeek = new Date();
       nextWeek.setDate(now.getDate() + 7);
-      query = query.where(
-        between(events.startDate, now, nextWeek)
-      ) as any;
+      conditions.push(between(events.startDate, now, nextWeek));
     }
 
-    // Apply sorting
-    if (sortBy === "newest") {
-      query = query.orderBy(sql`${events.id} desc`) as any;
-    } else if (sortBy === "popular") {
-      // For popular, we don't have a direct metric, so just use id desc for now
-      query = query.orderBy(sql`${events.id} desc`) as any;
-    } else {
-      query = query.orderBy(sql`${events.id} desc`) as any;
-    }
+    const where = and(...conditions);
 
+    // "newest" and "popular" both sort by id for now; there is no popularity metric yet.
     const [eventsList, total] = await Promise.all([
-      query.limit(pageSize).offset(offset),
-      db.select({ count: sql<number>`count(*)` }).from(events).where(
-        and(eq(events.archived, false), eq(events.approved, true))
-      )
+      db.select().from(events).where(where)
+        .orderBy(desc(events.id))
+        .limit(pageSize)
+        .offset(offset),
+      db.select({ count: sql<number>`count(*)::int` }).from(events).where(where),
     ]);
 
     return { events: eventsList, total: total[0].count };
   }
 
   async getEvents(): Promise<Event[]> {
-    return await db.select().from(events).where(eq(events.archived, false)).orderBy(events.id, 'desc');
+    return await db.select().from(events).where(eq(events.archived, false)).orderBy(desc(events.id));
   }
 
   async getEvent(id: number): Promise<Event | undefined> {
@@ -344,7 +346,7 @@ export class DatabaseStorage implements IStorage {
 
   // Stall operations
   async getStalls(): Promise<Stall[]> {
-    return await db.select().from(stalls).where(eq(stalls.archived, false)).orderBy(stalls.id, 'desc');
+    return await db.select().from(stalls).where(eq(stalls.archived, false)).orderBy(desc(stalls.id));
   }
 
   async getStallsByEvent(eventId: number): Promise<Stall[]> {
@@ -424,15 +426,12 @@ export class DatabaseStorage implements IStorage {
     sortOrder?: string
   ): Promise<{ products: Product[]; total: number }> {
     const offset = (page - 1) * pageSize;
-    const query = db.select({ ...products, }).from(products).where(
-      and(eq(products.archived, false), 
-      eq(products.approved, true))
-    );
+
+    // Collect every filter and apply them together (a second .where() would replace the first).
+    const conditions = [eq(products.archived, false), eq(products.approved, true)];
 
     if (searchTerm) {
-      query.where(
-        ilike(products.name, `%${searchTerm}%`)
-      );
+      conditions.push(ilike(products.name, `%${searchTerm}%`));
     }
 
     if (startDate && endDate) {
@@ -441,43 +440,49 @@ export class DatabaseStorage implements IStorage {
       // Set start to beginning of day and end to end of day
       start.setUTCHours(0, 0, 0, 0);
       end.setUTCHours(23, 59, 59, 999);
-      query
-        .leftJoin(stalls, eq(stalls.id, products.stallId))
-        .leftJoin(events, eq(events.id, stalls.eventId))
-        .where(
-          or(
-            between(events.startDate, start, end),
-            between(events.endDate, start, end))
+      // Products whose stall belongs to an event running in the date range
+      conditions.push(
+        inArray(
+          products.stallId,
+          db.select({ id: stalls.id })
+            .from(stalls)
+            .innerJoin(events, eq(events.id, stalls.eventId))
+            .where(or(
+              between(events.startDate, start, end),
+              between(events.endDate, start, end)
+            ))
         )
+      );
     }
 
     if (category) {
-      query.where(eq(products.category, category));
+      conditions.push(eq(products.category, category as Product["category"]));
     }
 
-    if (minPrice !== undefined && maxPrice !== undefined) {
-      query.where(
-        and(
-          gte(products.price, minPrice),
-          lte(products.price, maxPrice)
-        )
-      );
-    } else if (minPrice !== undefined) {
-      query.where(eq(products.price, minPrice));
-    } else if (maxPrice !== undefined) {
-      query.where(eq(products.price, maxPrice));
+    if (minPrice !== undefined && !isNaN(minPrice)) {
+      conditions.push(gte(products.price, minPrice));
+    }
+    if (maxPrice !== undefined && !isNaN(maxPrice)) {
+      conditions.push(lte(products.price, maxPrice));
     }
 
-    if (sortBy && sortOrder) {
-      query.orderBy(sortBy, sortOrder);
-    }
+    const where = and(...conditions);
+
+    // Only allow sorting by known columns; sortBy used to be passed to SQL unchecked.
+    const sortColumns = {
+      id: products.id,
+      name: products.name,
+      price: products.price,
+    } as const;
+    const sortColumn = sortColumns[sortBy as keyof typeof sortColumns] ?? products.id;
+    const orderBy = sortOrder?.toLowerCase() === "asc" ? asc(sortColumn) : desc(sortColumn);
 
     const [productsPaginates, total] = await Promise.all([
-      query.limit(pageSize).offset(offset),
-      db.select({ count: sql<number>`count(*)` }).from(products).where(
-        and(eq(products.archived, false), 
-        eq(products.approved, true))
-      )
+      db.select().from(products).where(where)
+        .orderBy(orderBy)
+        .limit(pageSize)
+        .offset(offset),
+      db.select({ count: sql<number>`count(*)::int` }).from(products).where(where),
     ]);
 
     return { products: productsPaginates, total: total[0].count };
@@ -487,13 +492,13 @@ export class DatabaseStorage implements IStorage {
     return await db.select().from(products).where(
       and(eq(products.archived, false), 
       eq(products.approved, true))
-    ).orderBy(products.id, 'desc');
+    ).orderBy(desc(products.id));
   }
 
   async getProductsAll(): Promise<Product[]> {
     return await db.select().from(products).where(
       and(eq(products.archived, false))
-    ).orderBy(products.id, 'desc');
+    ).orderBy(desc(products.id));
   }
 //where(and(eq(products.id, id), eq(products.archived, false)));
   async getProductsFeatured(): Promise<ProductWithDetails[]> {
@@ -502,7 +507,7 @@ export class DatabaseStorage implements IStorage {
       .where(and(eq(products.archived, false),eq(products.featured, true)))
       .leftJoin(stalls, eq(stalls.id, products.stallId))
       .leftJoin(events, eq(events.id, stalls.eventId))
-      .orderBy(products.id, 'desc');
+      .orderBy(desc(products.id));
   }
 
   async getProductsForFeaturedManager(): Promise<ProductWithDetails[]> {
@@ -522,7 +527,7 @@ export class DatabaseStorage implements IStorage {
       .where(eq(products.archived, false))
       .leftJoin(stalls, eq(stalls.id, products.stallId))
       .leftJoin(events, eq(events.id, stalls.eventId))
-      .orderBy(products.id, 'desc');
+      .orderBy(desc(products.id));
   }
 
   async updateFeaturedProducts(productIds: number[], featured: boolean): Promise<void> {
@@ -571,6 +576,8 @@ export class DatabaseStorage implements IStorage {
         dispatchStock: products.dispatchStock,
         stallId: products.stallId,
         approved: products.approved,
+        archived: products.archived,
+        featured: products.featured,
         category: products.category,
         stall: {
           id: stalls.id,
@@ -580,6 +587,8 @@ export class DatabaseStorage implements IStorage {
           imageUrl: stalls.imageUrl,
           vendorId: stalls.vendorId,
           eventId: stalls.eventId,
+          approved: stalls.approved,
+          archived: stalls.archived,
         },
         event: {
           id: events.id,
@@ -588,6 +597,11 @@ export class DatabaseStorage implements IStorage {
           startDate: events.startDate,
           endDate: events.endDate,
           imageUrl: events.imageUrl,
+          coverImageUrl: events.coverImageUrl,
+          location: events.location,
+          city: events.city,
+          approved: events.approved,
+          archived: events.archived,
         },
       })
       .from(products)
@@ -618,7 +632,7 @@ export class DatabaseStorage implements IStorage {
         )
       )
       .limit(4)
-      .orderBy(products.id, 'asc');
+      .orderBy(asc(products.id));
     return relativeProducts;
   }
 
@@ -633,7 +647,8 @@ export class DatabaseStorage implements IStorage {
     const [product] = await db
       .select()
       .from(products)
-      .where(and(eq(products.id, id), eq(products.archived, false), eq(products.approved, true)));
+      // No approved filter: vendors must be able to load and edit products still awaiting approval.
+      .where(and(eq(products.id, id), eq(products.archived, false)));
     return product;
   }
 
@@ -901,70 +916,114 @@ export class DatabaseStorage implements IStorage {
     return !!deleted;
   }
 
+  /**
+   * Creates an order from product IDs and quantities only. Prices, the coupon discount and the
+   * total are worked out here from the database, never taken from the client.
+   * Stock is reserved atomically so two buyers cannot take the last item twice.
+   */
   async createOrder(insertOrder: any): Promise<Order> {
+    // Merge duplicate lines and reject bad quantities before touching the database.
+    const requested = new Map<number, number>();
+    for (const item of Array.isArray(insertOrder.items) ? insertOrder.items : []) {
+      const productId = Number(item?.productId);
+      const quantity = Number(item?.quantity);
+      if (!Number.isInteger(productId) || !Number.isInteger(quantity) || quantity <= 0) {
+        throw new OrderValidationError("Invalid item in your cart");
+      }
+      requested.set(productId, (requested.get(productId) ?? 0) + quantity);
+    }
+    if (requested.size === 0) {
+      throw new OrderValidationError("Your cart is empty");
+    }
+    const productIds = Array.from(requested.keys());
+
+    // Re-validate the coupon on the server; the client's discount is ignored.
+    let coupon: Coupon | undefined;
+    let couponProductIds = new Set<number>();
+    if (insertOrder.couponCode) {
+      const result = await this.validateCoupon(String(insertOrder.couponCode), productIds);
+      if (!result.valid || !result.coupon) {
+        throw new OrderValidationError(result.message || "Coupon cannot be applied");
+      }
+      coupon = result.coupon;
+      couponProductIds = new Set(result.applicableProductIds ?? []);
+    }
+
     try {
-      // Start a transaction
       return await db.transaction(async (tx) => {
-        // Create the order
+        const productRows = await tx
+          .select()
+          .from(products)
+          .where(inArray(products.id, productIds));
+        const productById = new Map(productRows.map((p) => [p.id, p]));
+
+        let subtotal = 0;
+        let discountableSubtotal = 0;
+        for (const [productId, quantity] of Array.from(requested)) {
+          const product = productById.get(productId);
+          if (!product || product.archived || !product.approved) {
+            throw new OrderValidationError("A product in your cart is no longer available");
+          }
+
+          // Reserve stock only if enough is left at this moment.
+          const [reserved] = await tx
+            .update(products)
+            .set({
+              stock: sql<number>`${products.stock} - ${quantity}`,
+              availableToDispatch: sql<number>`${products.availableToDispatch} + ${quantity}`,
+            })
+            .where(and(eq(products.id, productId), gte(products.stock, quantity)))
+            .returning({ id: products.id });
+          if (!reserved) {
+            throw new OrderValidationError(`Not enough stock left for ${product.name}`);
+          }
+
+          subtotal += product.price * quantity;
+          if (couponProductIds.has(productId)) {
+            discountableSubtotal += product.price * quantity;
+          }
+        }
+
+        // Same rounding as the checkout form, so the customer sees the amount they are charged.
+        const discount = coupon
+          ? Math.round((discountableSubtotal * coupon.discountPercentage) / 100)
+          : 0;
+        const total = subtotal - discount;
+
         const [order] = await tx
           .insert(orders)
           .values({
             user_id: insertOrder.user_id,
             fullName: insertOrder.fullName,
             phone: insertOrder.phone,
-            total: insertOrder.total,
-            status: insertOrder.status || "pending",
+            total,
+            status: "pending",
             paymentMethod: insertOrder.paymentMethod,
           })
           .returning();
 
-        // Insert order items
-        if (insertOrder.items && Array.isArray(insertOrder.items) && insertOrder.items.length > 0) {
-          await tx
-            .insert(orderItems)
-            .values(
-              insertOrder.items.map((item: any) => ({
-                orderId: order.id,
-                productId: item.productId,
-                quantity: item.quantity,
-                price: item.price,
-              }))
-            );
+        await tx.insert(orderItems).values(
+          productIds.map((productId) => ({
+            orderId: order.id,
+            productId,
+            quantity: requested.get(productId)!,
+            price: productById.get(productId)!.price,
+            couponId: coupon && couponProductIds.has(productId) ? coupon.id : null,
+          }))
+        );
 
-          // Update product stock
-          for (const item of insertOrder.items) {
-            await tx
-              .update(products)
-              .set({
-                stock: sql<number>`${products.stock} - ${item.quantity}`,
-                availableToDispatch: sql<number>`${products.availableToDispatch} + ${item.quantity}`,
-              })
-              .where(eq(products.id, item.productId));
-          }
-
-          // Create orderDeliveryStatus records for each distinct stall
-          // Get distinct stall IDs from products in order items
-          const productIds = insertOrder.items.map((item: any) => item.productId);
-          const productsWithStalls = await tx
-            .select({ stallId: products.stallId })
-            .from(products)
-            .where(inArray(products.id, productIds));
-          
-          // Get unique stall IDs (filter out nulls just in case)
-          const distinctStallIds = Array.from(
-            new Set(productsWithStalls.map(p => p.stallId).filter(Boolean))
-          ) as number[];
-
-          // Insert a pending delivery status record for each stall
-          if (distinctStallIds.length > 0) {
-            await tx.insert(orderDeliveryStatus).values(
-              distinctStallIds.map(stallId => ({
-                orderId: order.id,
-                stallId,
-                status: 'pending' as const,
-              }))
-            );
-          }
+        // A pending delivery status record for each distinct stall
+        const distinctStallIds = Array.from(
+          new Set(productRows.map((p) => p.stallId).filter(Boolean))
+        ) as number[];
+        if (distinctStallIds.length > 0) {
+          await tx.insert(orderDeliveryStatus).values(
+            distinctStallIds.map((stallId) => ({
+              orderId: order.id,
+              stallId,
+              status: "pending" as const,
+            }))
+          );
         }
 
         // Clear cart if user is logged in
@@ -977,6 +1036,7 @@ export class DatabaseStorage implements IStorage {
         return order;
       });
     } catch (error) {
+      if (error instanceof OrderValidationError) throw error;
       console.error('Error creating order:', error);
       throw new Error('Failed to create order');
     }
@@ -990,38 +1050,32 @@ export class DatabaseStorage implements IStorage {
       .returning())[0];
   }
 
-  async cancelOrder(orderId: number): Promise<Order | undefined | string> {
-    //Stop order cancellation if order is already cancelled or delivered
-    const [existingOrder] = await db
-      .select()
-      .from(orders)
-      .where(eq(orders.id, orderId));
-    
-    if (!existingOrder || existingOrder.status === "cancelled" || existingOrder.status === "delivered") {
-      return "Order cannot be cancelled";
-      throw new Error("Order cannot be cancelled");
-    }
-
+  /**
+   * Moves a still-pending order to `finalStatus`, gives its stock back and puts its items back in
+   * the customer's cart. Only a pending order changes, so a paid or already released order is
+   * never restocked twice. Returns true when this call released the order.
+   */
+  async releasePendingOrder(
+    orderId: number,
+    finalStatus: "cancelled" | "failed" | "expired"
+  ): Promise<boolean> {
     try {
       return await db.transaction(async (tx) => {
-        // Get order items before updating
-        const order = await tx
-          .select()
-          .from(orders)
-          .where(eq(orders.id, orderId));
+        // The status condition makes this safe against a PayHere notification arriving at the same time.
+        const [released] = await tx
+          .update(orders)
+          .set({ status: finalStatus })
+          .where(and(eq(orders.id, orderId), eq(orders.status, "pending")))
+          .returning();
+        if (!released) return false;
 
-        if (!order || order.length === 0) {
-          return undefined;
-        }
-
-        // Get order items
         const items = await tx
           .select()
           .from(orderItems)
           .where(eq(orderItems.orderId, orderId));
 
-        // Restore product stock for each item
         for (const item of items) {
+          if (!item.productId) continue;
           await tx
             .update(products)
             .set({
@@ -1029,23 +1083,88 @@ export class DatabaseStorage implements IStorage {
               availableToDispatch: sql<number>`${products.availableToDispatch} - ${item.quantity}`,
             })
             .where(eq(products.id, item.productId));
+
+          // Give the customer their cart back so they can try paying again.
+          if (released.user_id) {
+            const [existing] = await tx
+              .select()
+              .from(cartItems)
+              .where(and(eq(cartItems.userId, released.user_id), eq(cartItems.productId, item.productId)))
+              .limit(1);
+            if (existing) {
+              await tx
+                .update(cartItems)
+                .set({ quantity: existing.quantity + item.quantity })
+                .where(eq(cartItems.id, existing.id));
+            } else {
+              await tx.insert(cartItems).values({
+                userId: released.user_id,
+                productId: item.productId,
+                quantity: item.quantity,
+              });
+            }
+          }
         }
 
-        // Update order status to cancelled
-        const [updatedOrder] = await tx
-          .update(orders)
-          .set({
-            status: "cancelled"
-          })
-          .where(eq(orders.id, orderId))
-          .returning();
-
-        return updatedOrder;
+        return true;
       });
     } catch (error) {
-      console.error('Error cancelling order:', error);
-      throw new Error('Failed to cancel order');
+      console.error('Error releasing order:', error);
+      throw new Error('Failed to release order');
     }
+  }
+
+  /**
+   * Marks an order paid after a verified PayHere notification. If the order had already been
+   * released (cancelled, failed or expired) its stock is taken again, because the money was taken.
+   */
+  async markOrderPaid(orderId: number, paymentId: string): Promise<Order | undefined> {
+    return await db.transaction(async (tx) => {
+      const [order] = await tx.select().from(orders).where(eq(orders.id, orderId));
+      if (!order) return undefined;
+      if (order.status === "paid") return order;
+
+      if (order.status !== "pending") {
+        console.warn(`PayHere payment ${paymentId} arrived for order ${orderId} after it was ${order.status}; taking stock again.`);
+        const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, orderId));
+        for (const item of items) {
+          if (!item.productId) continue;
+          await tx
+            .update(products)
+            .set({
+              stock: sql<number>`${products.stock} - ${item.quantity}`,
+              availableToDispatch: sql<number>`${products.availableToDispatch} + ${item.quantity}`,
+            })
+            .where(eq(products.id, item.productId));
+        }
+      }
+
+      const [updated] = await tx
+        .update(orders)
+        .set({ status: "paid", paymentId })
+        .where(eq(orders.id, orderId))
+        .returning();
+      return updated;
+    });
+  }
+
+  /** Releases PayHere orders that stayed unpaid longer than the given number of minutes. */
+  async expireStalePayhereOrders(olderThanMinutes: number): Promise<number> {
+    const cutoff = new Date(Date.now() - olderThanMinutes * 60 * 1000);
+    const stale = await db
+      .select({ id: orders.id })
+      .from(orders)
+      .where(and(
+        eq(orders.paymentMethod, "payhere"),
+        eq(orders.status, "pending"),
+        lt(orders.createdAt, cutoff)
+      ));
+
+    let expired = 0;
+    for (const { id } of stale) {
+      if (await this.releasePendingOrder(id, "expired")) expired++;
+    }
+    return expired;
   }
 
   // async getUserOrders(userId: number): Promise<Order[]> {
@@ -1073,7 +1192,87 @@ export class DatabaseStorage implements IStorage {
       .leftJoin(stalls, eq(stalls.id, products.stallId))
       .leftJoin(events, eq(events.id, stalls.eventId))
       .where(eq(orders.user_id, userId))
-      .orderBy(orders.createdAt, 'desc');
+      .orderBy(desc(orders.createdAt));
+  }
+
+  /**
+   * A customer's orders for the account page, newest first, each split by stall with the
+   * stall's items, event and pickup status.
+   */
+  async getUserOrderDetails(userId: number) {
+    const rows = await db
+      .select({
+        orderId: orders.id,
+        total: orders.total,
+        status: orders.status,
+        paymentMethod: orders.paymentMethod,
+        createdAt: orders.createdAt,
+        itemId: orderItems.id,
+        quantity: orderItems.quantity,
+        price: orderItems.price,
+        productId: products.id,
+        productName: products.name,
+        imageUrl: products.imageUrl,
+        stallId: stalls.id,
+        stallName: stalls.name,
+        stallLocation: stalls.location,
+        eventId: events.id,
+        eventName: events.name,
+        eventLocation: events.location,
+        eventCity: events.city,
+        eventStart: events.startDate,
+        eventEnd: events.endDate,
+        pickupStatus: orderDeliveryStatus.status,
+      })
+      .from(orders)
+      .innerJoin(orderItems, eq(orderItems.orderId, orders.id))
+      .leftJoin(products, eq(products.id, orderItems.productId))
+      .leftJoin(stalls, eq(stalls.id, products.stallId))
+      .leftJoin(events, eq(events.id, stalls.eventId))
+      .leftJoin(
+        orderDeliveryStatus,
+        and(eq(orderDeliveryStatus.orderId, orders.id), eq(orderDeliveryStatus.stallId, stalls.id)),
+      )
+      .where(eq(orders.user_id, userId))
+      .orderBy(desc(orders.createdAt), asc(orderItems.id));
+
+    type StallGroup = {
+      stall: { id: number | null; name: string | null; location: string | null };
+      event: { id: number; name: string; location: string; city: string | null; startDate: Date; endDate: Date } | null;
+      pickupStatus: "pending" | "ready" | "delivered" | null;
+      items: { id: number; productId: number | null; name: string | null; imageUrl: string | null; quantity: number; price: number }[];
+    };
+    type OrderGroup = {
+      id: number;
+      total: number;
+      status: string;
+      paymentMethod: string;
+      createdAt: Date | null;
+      stalls: StallGroup[];
+    };
+
+    const byOrder = new Map<number, OrderGroup>();
+    for (const r of rows) {
+      let order = byOrder.get(r.orderId);
+      if (!order) {
+        order = { id: r.orderId, total: r.total, status: r.status, paymentMethod: r.paymentMethod, createdAt: r.createdAt, stalls: [] };
+        byOrder.set(r.orderId, order);
+      }
+      let group = order.stalls.find((g) => g.stall.id === r.stallId);
+      if (!group) {
+        group = {
+          stall: { id: r.stallId, name: r.stallName, location: r.stallLocation },
+          event: r.eventId
+            ? { id: r.eventId, name: r.eventName!, location: r.eventLocation!, city: r.eventCity, startDate: r.eventStart!, endDate: r.eventEnd! }
+            : null,
+          pickupStatus: r.pickupStatus,
+          items: [],
+        };
+        order.stalls.push(group);
+      }
+      group.items.push({ id: r.itemId, productId: r.productId, name: r.productName, imageUrl: r.imageUrl, quantity: r.quantity, price: r.price });
+    }
+    return Array.from(byOrder.values());
   }
 
   async getOrder(order_id: number): Promise<Order[]> {
@@ -1272,7 +1471,7 @@ export class DatabaseStorage implements IStorage {
       .from(events)
       .innerJoin(stalls, eq(stalls.eventId, events.id))
       .where(and(eq(stalls.vendorId, vendorId), eq(events.archived, false)))
-      .orderBy(events.startDate, 'desc');
+      .orderBy(desc(events.startDate));
 
     // Distinct by event id
     const seen = new Set<number>();
@@ -1286,7 +1485,7 @@ export class DatabaseStorage implements IStorage {
       .select()
       .from(stalls)
       .where(and(eq(stalls.vendorId, vendorId), eq(stalls.eventId, eventId), eq(stalls.archived, false)))
-      .orderBy(stalls.id, 'asc');
+      .orderBy(asc(stalls.id));
   }
 
   // Vendor: orders for a specific stall (with items limited to that stall)
@@ -1316,7 +1515,7 @@ export class DatabaseStorage implements IStorage {
       .innerJoin(orderItems, eq(orderItems.orderId, orders.id))
       .innerJoin(products, eq(products.id, orderItems.productId))
       .where(eq(products.stallId, stallId))
-      .orderBy(orders.createdAt, 'desc');
+      .orderBy(desc(orders.createdAt));
 
     // Group items by order
     const byOrder = new Map<number, any>();
@@ -1363,11 +1562,14 @@ export class DatabaseStorage implements IStorage {
       .innerJoin(orderItems, eq(orderItems.orderId, orders.id))
       .innerJoin(products, eq(products.id, orderItems.productId))
       .innerJoin(stalls, eq(stalls.id, products.stallId))
+      // Match delivery status per order AND stall; joining on the order alone repeated every item
+      // once per stall in the order.
       .leftJoin(orderDeliveryStatus, and(
-        eq(orderDeliveryStatus.orderId, orders.id)
+        eq(orderDeliveryStatus.orderId, orders.id),
+        eq(orderDeliveryStatus.stallId, stalls.id)
       ))
       .where(and(eq(stalls.vendorId, vendorId), eq(stalls.eventId, eventId)))
-      .orderBy(orders.createdAt, 'desc');
+      .orderBy(desc(orders.createdAt));
 
     const byOrder = new Map<number, any>();
     for (const r of rows) {
@@ -1444,6 +1646,30 @@ export class DatabaseStorage implements IStorage {
       byStall,
       byDay,
     };
+  }
+
+  async createVendorApplication(data: InsertVendorApplication & { userId?: number | null }): Promise<VendorApplication> {
+    const [row] = await db
+      .insert(vendorApplications)
+      .values({ ...data, eventId: data.eventId ?? null, note: data.note || null, userId: data.userId ?? null })
+      .returning();
+    return row;
+  }
+
+  async createContactMessage(data: InsertContactMessage & { userId?: number | null }): Promise<ContactMessage> {
+    const [row] = await db
+      .insert(contactMessages)
+      .values({ ...data, orderNumber: data.orderNumber || null, userId: data.userId ?? null })
+      .returning();
+    return row;
+  }
+
+  async getContactMessages(): Promise<ContactMessage[]> {
+    return await db.select().from(contactMessages).orderBy(desc(contactMessages.createdAt));
+  }
+
+  async getVendorApplications(): Promise<VendorApplication[]> {
+    return await db.select().from(vendorApplications).orderBy(desc(vendorApplications.createdAt));
   }
 
   async createSubscriber(email: string): Promise<Subscriber[] | any> {
@@ -1530,7 +1756,7 @@ export class DatabaseStorage implements IStorage {
         eq(orderDeliveryStatus.stallId, stalls.id)
       ))
       .where(eq(stalls.vendorId, vendorId))
-      .orderBy(orders.createdAt, 'desc');
+      .orderBy(desc(orders.createdAt));
 
     if (rows.length === 0) {
       return [];
@@ -1722,7 +1948,7 @@ export class DatabaseStorage implements IStorage {
       .select()
       .from(events)
       .where(eq(events.archived, true))
-      .orderBy(events.endDate, 'desc');
+      .orderBy(desc(events.endDate));
   }
 
   // Get archived stalls
@@ -1731,7 +1957,7 @@ export class DatabaseStorage implements IStorage {
       .select()
       .from(stalls)
       .where(eq(stalls.archived, true))
-      .orderBy(stalls.id, 'desc');
+      .orderBy(desc(stalls.id));
   }
 
   // Get archived products
@@ -1740,7 +1966,7 @@ export class DatabaseStorage implements IStorage {
       .select()
       .from(products)
       .where(eq(products.archived, true))
-      .orderBy(products.id, 'desc');
+      .orderBy(desc(products.id));
   }
 
   // Archive expired events, stalls, and products
@@ -2049,7 +2275,7 @@ export class DatabaseStorage implements IStorage {
           eq(product_feedback.status, "approved")
         )
       )
-      .orderBy(product_feedback.createdAt, "desc");
+      .orderBy(desc(product_feedback.createdAt));
   }
 
   async updateFeedbackStatus(feedbackId: number, status: "approved" | "rejected"): Promise<void> {

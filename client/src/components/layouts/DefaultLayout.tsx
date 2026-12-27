@@ -1,38 +1,42 @@
-import React, { ReactNode } from "react";
-import { Logo } from "../common/logo";
-import { DefaultNavigation } from "../common/DefaultNavigation";
-import { DefaultFooter } from "../common/DefaultFooter";
+import { ReactNode, useEffect } from "react";
+import { SiteHeader } from "@/components/public/SiteHeader";
+import { SiteFooter } from "@/components/public/SiteFooter";
+import { NewsletterSection } from "@/components/public/NewsletterSection";
+import "@/styles/tgn/index.css";
 
 interface DefaultLayoutProps {
-    children: ReactNode;
-    transparentHeader?: boolean;
+  children: ReactNode;
+  /** Kept for existing routes; the new header needs no special mode. */
+  transparentHeader?: boolean;
+  /** The design shows the newsletter band on content pages, not on account, cart, checkout or auth. */
+  newsletter?: boolean;
 }
 
-export function DefaultLayout(
-    { children }: DefaultLayoutProps
-) {
-    return (
-        <div className="min-h-screen flex">
-            <div className="flex-1">
-                <header className="fixed left-0 right-0 top-0 z-50 bg-white shadow-xs border-b border-slate-100">
-                    <div className="mx-auto max-w-7xl">
-                        <div className="flex h-16 items-center justify-between px-6">
-                            <Logo />
-                            <DefaultNavigation />
-                        </div>
-                    </div>
-                </header>
-                <div className="h-16" />
-                <>
-                    {React.Children.map(children, child => {
-                        if (React.isValidElement(child)) {
-                            return React.cloneElement(child);
-                        }
-                        return child;
-                    })}
-                </>
-                <DefaultFooter/>
-            </div>
-        </div>
-    );
+/**
+ * Public site layout (Tap Grab Now design). Only the header, newsletter and footer carry the
+ * `tgn` class: page content opts in itself as each page moves to the new design, so pages still
+ * built with Tailwind are not restyled by the design CSS.
+ */
+export function DefaultLayout({ children, newsletter = true }: DefaultLayoutProps) {
+  // html-level rules from the design (smooth scrolling, sticky-header scroll padding).
+  useEffect(() => {
+    document.documentElement.classList.add("tgn-html");
+    return () => document.documentElement.classList.remove("tgn-html");
+  }, []);
+
+  return (
+    <>
+      <div className="tgn">
+        <a className="skip-link visually-hidden-focusable" href="#main">
+          Skip to main content
+        </a>
+        <SiteHeader />
+      </div>
+      <main id="main">{children}</main>
+      <div className="tgn">
+        {newsletter && <NewsletterSection />}
+        <SiteFooter compact={!newsletter} />
+      </div>
+    </>
+  );
 }

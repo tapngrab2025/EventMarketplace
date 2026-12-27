@@ -26,7 +26,8 @@ export function ProtectedRoute({
   if (!user || (roles && !roles.includes(user.role))) {
     return (
       <Route path={path}>
-        <Redirect to={!user ? "/auth" : "/"} />
+        {/* After logging in, come back to the page that asked for it. */}
+        <Redirect to={!user ? `/login?next=${encodeURIComponent(window.location.pathname)}` : "/"} />
       </Route>
     );
   }

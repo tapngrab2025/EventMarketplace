@@ -18,6 +18,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { apiRequest } from "@/lib/queryClient";
 import { QRCodeSVG } from "qrcode.react";
+import { pickupQrValue } from "@/lib/pickup-qr";
 
 type StallInfo = {
   id: number | string;
@@ -120,15 +121,11 @@ function getStatusClass(status?: string | null) {
 }
 
 function buildQrValue(stallGroup: StallGroup) {
-  return JSON.stringify({
-    type: "stall_order",
-    orderId: stallGroup.orderId,
-    stallId: stallGroup.stall.id,
-    items: stallGroup.items.map((item) => ({
-      productId: item.product.id,
-      quantity: item.quantity,
-    })),
-  });
+  return pickupQrValue(
+    stallGroup.orderId,
+    stallGroup.stall.id,
+    stallGroup.items.map((item) => ({ productId: item.product.id, quantity: item.quantity })),
+  );
 }
 
 function downloadQRCode(stall: StallInfo) {

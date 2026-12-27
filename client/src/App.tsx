@@ -5,7 +5,7 @@ import { Toaster } from "@/components/ui/toaster";
 import { AuthProvider } from "@/hooks/use-auth";
 import { ProtectedRoute } from "./lib/protected-route";
 import NotFound from "@/pages/not-found";
-import AuthPage from "@/pages/auth-page";
+import { ForgotPasswordPage, LoginPage, RegisterPage } from "@/pages/auth";
 import HomePage from "@/pages/home-page";
 import VendorDashboard from "@/pages/vendor-dashboard";
 import VendorEventNew from "./pages/vendor/events/new";
@@ -15,7 +15,6 @@ import VendorStallEdit from "./pages/vendor/stalls/[id]/edit";
 import VendorProductNew from "./pages/vendor/products/new/[stallId]";
 import VendorProductEdit from "./pages/vendor/products/[id]/edit";
 import AdminDashboard from "@/pages/admin-dashboard";
-import ProfilePage from "@/pages/profile-page";
 import OrganizerDashboard from "@/pages/organizer-dashboard";
 import { VendorLayout } from "./components/layouts/VendorLayout";
 import { AdminLayout } from "./components/layouts/AdminLayout";
@@ -27,12 +26,18 @@ import ThankYouPage from "./pages/payment/thank-you/[id]";
 import PaymentCancelPage from "./pages/payment/cancel/[id]";
 // import ProductPage from "./pages/product-page";
 import ProductDetails from "@/pages/products/[id]";
-import AllProducts from "./pages/all-products";
-import EventsPage from "@/pages/events";
-import SearchPage from "./pages/search-page";
-import EventSearchPage from "./pages/event-search-page";
-import EventDetailsCityPage from "./pages/event/[city]";
-import EventDetailsCategoryPage from "./pages/event/[category]";
+import ProductsListing from "@/pages/products-listing";
+import EventsListing from "@/pages/events-listing";
+import CartPage from "@/pages/cart-page";
+import AccountPage from "@/pages/account-page";
+import VendorsPage from "@/pages/vendors-page";
+import PricingPage from "@/pages/pricing-page";
+import HelpPage from "@/pages/help-page";
+import ContactPage from "@/pages/contact-page";
+import AboutPage from "@/pages/about-page";
+import TermsPage from "@/pages/terms-page";
+import PrivacyPage from "@/pages/privacy-page";
+import CheckoutPage from "@/pages/checkout-page";
 import AdminArchives from "./pages/admin-archives";
 import FeaturedProductManager from "./components/admin/FeaturedProductManager";
 
@@ -46,15 +51,102 @@ function Router() {
           </DefaultLayout>
         )
       } />
+      <Route path="/vendors" component={
+        () => (
+          <DefaultLayout>
+            <VendorsPage />
+          </DefaultLayout>
+        )
+      } />
+      <Route path="/pricing" component={
+        () => (
+          <DefaultLayout>
+            <PricingPage />
+          </DefaultLayout>
+        )
+      } />
+      <Route path="/help" component={
+        () => (
+          <DefaultLayout>
+            <HelpPage />
+          </DefaultLayout>
+        )
+      } />
+      <Route path="/contact" component={
+        () => (
+          <DefaultLayout>
+            <ContactPage />
+          </DefaultLayout>
+        )
+      } />
+      <Route path="/about" component={
+        () => (
+          <DefaultLayout>
+            <AboutPage />
+          </DefaultLayout>
+        )
+      } />
+      <Route path="/terms" component={
+        () => (
+          <DefaultLayout>
+            <TermsPage />
+          </DefaultLayout>
+        )
+      } />
+      <Route path="/privacy" component={
+        () => (
+          <DefaultLayout>
+            <PrivacyPage />
+          </DefaultLayout>
+        )
+      } />
+      <Route path="/cart" component={
+        () => (
+          <DefaultLayout newsletter={false}>
+            <CartPage />
+          </DefaultLayout>
+        )
+      } />
+      <Route path="/checkout" component={
+        () => (
+          <DefaultLayout newsletter={false}>
+            <CheckoutPage />
+          </DefaultLayout>
+        )
+      } />
+      {/* /auth is the old login address; links and redirects still point at it. */}
       <Route path="/auth" component={
         () => (
-          <AuthPage />
+          <DefaultLayout newsletter={false}>
+            <LoginPage />
+          </DefaultLayout>
+        )
+      } />
+      <Route path="/login" component={
+        () => (
+          <DefaultLayout newsletter={false}>
+            <LoginPage />
+          </DefaultLayout>
+        )
+      } />
+      <Route path="/register" component={
+        () => (
+          <DefaultLayout newsletter={false}>
+            <RegisterPage />
+          </DefaultLayout>
+        )
+      } />
+      <Route path="/forgot-password" component={
+        () => (
+          <DefaultLayout newsletter={false}>
+            <ForgotPasswordPage />
+          </DefaultLayout>
         )
       } />
       <Route path="/products" component={
         () => (
           <DefaultLayout>
-            <AllProducts />
+            <ProductsListing />
           </DefaultLayout>
         )
       } />
@@ -69,7 +161,7 @@ function Router() {
       <Route path="/events" component={
         () => (
           <DefaultLayout>
-            <EventsPage />
+            <EventsListing />
           </DefaultLayout>
         )
       } />
@@ -81,30 +173,30 @@ function Router() {
         )
       } />
       <Route path="/event/city/:city" component={
-        () => (
+        ({ params }: { params: { city: string } }) => (
           <DefaultLayout>
-            <EventDetailsCityPage />
+            <EventsListing initialLocation={decodeURIComponent(params.city)} />
           </DefaultLayout>
         )
       } />
       <Route path="/event/category/:category" component={
-        () => (
+        ({ params }: { params: { category: string } }) => (
           <DefaultLayout>
-            <EventDetailsCategoryPage />
+            <EventsListing initialCategory={decodeURIComponent(params.category)} />
           </DefaultLayout>
         )
       } /> 
       <Route path="/search" component={
         () => (
           <DefaultLayout>
-            <SearchPage />
+            <ProductsListing />
           </DefaultLayout>
         )
       } />
       <Route path="/event-search" component={
         () => (
           <DefaultLayout>
-            <EventSearchPage />
+            <EventsListing />
           </DefaultLayout>
         )
       } />
@@ -130,8 +222,8 @@ function Router() {
         path="/profile"
         component={
           () => (
-            <DefaultLayout>
-              <ProfilePage />
+            <DefaultLayout newsletter={false}>
+              <AccountPage />
             </DefaultLayout>
           )
         }
@@ -290,7 +382,7 @@ function Router() {
       <ProtectedRoute
         path="/payment/thank-you/:id"
         component={() => (
-          <DefaultLayout>
+          <DefaultLayout newsletter={false}>
             <ThankYouPage />
           </DefaultLayout>
         )}
@@ -299,7 +391,7 @@ function Router() {
       <ProtectedRoute
         path="/payment/cancel/:id"
         component={() => (
-          <DefaultLayout>
+          <DefaultLayout newsletter={false}>
             <PaymentCancelPage />
           </DefaultLayout>
         )}

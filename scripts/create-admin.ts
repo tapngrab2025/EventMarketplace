@@ -1,99 +1,46 @@
+import { randomBytes } from "crypto";
 import { db } from "../server/db";
 import { users, system_settings } from "../shared/schema";
 import { hashPassword } from "../server/auth";
 import { eq } from "drizzle-orm";
 
+// Seed accounts. Passwords come from the environment (e.g. SEED_ADMIN_PASSWORD); when one is not
+// set, a random password is generated and printed once. Never commit real passwords here.
+const seedAccounts = [
+  { username: "adminTap", role: "admin", email: "adminTap@mail.com", passwordEnv: "SEED_ADMIN_PASSWORD" },
+  { username: "vendorTap", role: "vendor", email: "vendorTap@mail.com", passwordEnv: "SEED_VENDOR_PASSWORD" },
+  { username: "organizerTap", role: "organizer", email: "organizerTap@mail.com", passwordEnv: "SEED_ORGANIZER_PASSWORD" },
+  { username: "customerTap", role: "customer", email: "customerTap@mail.com", passwordEnv: "SEED_CUSTOMER_PASSWORD" },
+] as const;
+
 async function createAdmin() {
   try {
-    const password = "u@#&YB5MubLGM1sr"; 
-    const hashedPassword = await hashPassword(password);
+    for (const account of seedAccounts) {
+      // Check the username we actually create, so running the script twice is safe.
+      const existing = await db.query.users.findFirst({
+        where: eq(users.username, account.username),
+      });
+      if (existing) {
+        console.log(`${account.username} already exists, skipping`);
+        continue;
+      }
 
-    const vendorTap = "vendorTap";
-    const vendorTapPassword = "Bu@W98aFxDm4jsm8";
-    const organizerTap = "organizerTap";
-    const organizerTapPassword = "aFxDm4MubLGvJTer";
-    const customerTap = "customerTap";
-    const customerTapPassword = "wYiD$&81#woi0Rja";
-    const vendorHashedTapPassword = await hashPassword(vendorTapPassword);
-    const organizerHashedTapPassword = await hashPassword(organizerTapPassword);
-    const customerHashedTapPassword = await hashPassword(customerTapPassword);
+      const fromEnv = process.env[account.passwordEnv];
+      const password = fromEnv || randomBytes(12).toString("base64url");
 
+      await db.insert(users).values({
+        username: account.username,
+        password: await hashPassword(password),
+        role: account.role,
+        email: account.email,
+      });
 
-    // Check if admin already exists
-    const existingAdmin = await db.query.users.findFirst({
-      where: eq(users.username, "admin"),
-    });
-
-    if (existingAdmin) {
-      process.exit(0);
+      console.log(
+        fromEnv
+          ? `Created ${account.username} (${account.role}) with the password from ${account.passwordEnv}`
+          : `Created ${account.username} (${account.role}) with generated password: ${password}`
+      );
     }
-
-    // Create admin user
-    await db.insert(users).values({
-      username: "adminTap",
-      password: hashedPassword,
-      role: "admin",
-      name: "System Admin",
-      email: "adminTap@mail.com",
-    });
-    //"admin", "vendor", "customer", "organizer"
-
-    // Check if vendor already exists
-    const existingVendorTap = await db.query.users.findFirst({
-      where: eq(users.username, "vendor"),
-    });
-
-    if (existingVendorTap) {
-      process.exit(0);
-    }
-
-    // Create vendor user
-    await db.insert(users).values({
-      username: vendorTap,
-      password: vendorHashedTapPassword,
-      role: "vendor",
-      name: "Vendor",
-      email: "vendorTap@mail.com",
-    });
-
-    // Check if organizer already exists
-    const existingOrganizerTap = await db.query.users.findFirst({
-      where: eq(users.username, "organizer"),
-    });
-
-    if (existingOrganizerTap) {
-      process.exit(0);
-    }
-
-    // Create organizer user
-    await db.insert(users).values({
-      username: organizerTap,
-      password: organizerHashedTapPassword,
-      role: "organizer",
-      name: "Organizer",
-      email: "organizerTap@mail.com",
-    });
-    
-
-    // Check if customer already exists
-    const existingCustomerTap = await db.query.users.findFirst({
-      where: eq(users.username, "customer"),
-    });
-
-    if (existingCustomerTap) {
-      process.exit(0);
-    }
-
-    // Create customer user
-    await db.insert(users).values({
-      username: customerTap,
-      password: customerHashedTapPassword,
-      role: "customer",
-      name: "Customer",
-      email: "customerTap@mail.com",
-    });
-
-
 
     // Initialize feedback settings if not exists
     const existingSettings = await db.query.system_settings.findFirst({
@@ -107,11 +54,11 @@ async function createAdmin() {
         description: "Controls whether product feedback feature is enabled",
       });
     }
-
   } catch (error) {
     console.error("Error creating admin user:", error);
+    process.exitCode = 1;
   } finally {
-    process.exit(0);
+    process.exit();
   }
 }
 
