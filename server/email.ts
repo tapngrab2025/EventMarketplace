@@ -1,6 +1,18 @@
 import { createHash, createHmac } from "crypto";
+import nodemailer, { type Transporter } from "nodemailer";
 
-type EmailMessage = {
+/*
+ * How email leaves the app, chosen by EMAIL_TRANSPORT in .env:
+ *   ses  (default)  Amazon SES, for production. Needs AWS_REGION, AWS_ACCESS_KEY_ID,
+ *                   AWS_SECRET_ACCESS_KEY (and AWS_SESSION_TOKEN if temporary).
+ *   smtp            Any SMTP server, e.g. a Mailtrap testing inbox, which catches every
+ *                   email so nothing reaches real people. Needs SMTP_HOST, SMTP_PORT,
+ *                   SMTP_USER, SMTP_PASS; SMTP_SECURE=true for port 465.
+ *   log             Prints emails to the server console instead of sending them.
+ * EMAIL_FROM is the sender address for all of them.
+ */
+
+export type EmailMessage = {
   to: string;
   subject: string;
   text: string;
@@ -23,8 +35,62 @@ const getSignatureKey = (secret: string, date: string, region: string) => {
   return hmac(serviceKey, "aws4_request");
 };
 
-/** Sends a transactional email through the AWS SES Query API using Signature V4. */
+/** Sends an email using the transport set by EMAIL_TRANSPORT (see the top of this file). */
 export async function sendEmail(message: EmailMessage): Promise<void> {
+  const transport = (process.env.EMAIL_TRANSPORT || "ses").trim().toLowerCase();
+  switch (transport) {
+    case "ses":
+      return sendWithSes(message);
+    case "smtp":
+      return sendWithSmtp(message);
+    case "log":
+      return logEmail(message);
+    default:
+      throw new Error(`Unknown EMAIL_TRANSPORT "${transport}". Use ses, smtp or log.`);
+  }
+}
+
+let smtpTransporter: Transporter | undefined;
+
+function getSmtpTransporter(): Transporter {
+  if (!smtpTransporter) {
+    const port = Number(process.env.SMTP_PORT || 587);
+    smtpTransporter = nodemailer.createTransport({
+      host: getRequiredEnv("SMTP_HOST"),
+      port,
+      secure: process.env.SMTP_SECURE ? process.env.SMTP_SECURE === "true" : port === 465,
+      auth: { user: getRequiredEnv("SMTP_USER"), pass: getRequiredEnv("SMTP_PASS") },
+    });
+  }
+  return smtpTransporter;
+}
+
+async function sendWithSmtp(message: EmailMessage): Promise<void> {
+  await getSmtpTransporter().sendMail({
+    from: getRequiredEnv("EMAIL_FROM"),
+    to: message.to,
+    subject: message.subject,
+    text: message.text,
+    html: message.html,
+  });
+}
+
+async function logEmail(message: EmailMessage): Promise<void> {
+  console.log(
+    [
+      "----- Email (EMAIL_TRANSPORT=log, not sent) -----",
+      `From: ${process.env.EMAIL_FROM || "(EMAIL_FROM not set)"}`,
+      `To: ${message.to}`,
+      `Subject: ${message.subject}`,
+      "",
+      message.text,
+      "-------------------------------------------------",
+    ].join("\n"),
+  );
+}
+
+/** Sends a transactional email through the AWS SES Query API using Signature V4. */
+async function sendWithSes(message: EmailMessage): Promise<void> {
   const region = getRequiredEnv("AWS_REGION");
   const accessKeyId = getRequiredEnv("AWS_ACCESS_KEY_ID");
   const secretAccessKey = getRequiredEnv("AWS_SECRET_ACCESS_KEY");
@@ -73,6 +139,6 @@ export async function sendEmail(message: EmailMessage): Promise<void> {
 
   const response = await fetch(`https://${host}/`, { method: "POST", headers, body });
   if (!response.ok) {
-    throw new Error(`Dispatch email could not be sent (${response.status}): ${await response.text()}`);
+    throw new Error(`Email could not be sent through SES (${response.status}): ${await response.text()}`);
   }
 }

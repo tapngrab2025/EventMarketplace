@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ClipboardList,
   Inbox,
+  Send,
   Loader2,
   MailCheck,
   MoreHorizontal,
@@ -49,7 +50,10 @@ type Application = Omit<VendorApplication, "createdAt"> & {
   createdAt: string | null;
   eventName: string | null;
   account: Account | null;
+  /** The latest set-up link emailed for this application, if any. */
+  invite: { createdAt: string | null; expiresAt: string; usedAt: string | null; role: GrantRole | null } | null;
 };
+type GrantResult = { account: Account | null; invited: boolean; emailSent: boolean };
 type Status = VendorApplication["status"];
 type GrantRole = "vendor" | "organizer";
 
@@ -101,17 +105,41 @@ export default function AdminApplications() {
 
   const grantAccess = useMutation({
     mutationFn: async ({ id, role }: { id: number; role: GrantRole }) =>
-      (await apiRequest("POST", `/api/vendor-applications/${id}/grant`, { role })).json() as Promise<{ account: Account }>,
-    onSuccess: ({ account }) => {
+      (await apiRequest("POST", `/api/vendor-applications/${id}/grant`, { role })).json() as Promise<GrantResult>,
+    onSuccess: ({ account, invited, emailSent }, { id }) => {
       queryClient.invalidateQueries({ queryKey: QUERY_KEY });
       queryClient.invalidateQueries({ queryKey: ["/api/users"] });
-      toast({ title: "Access granted", description: `${account.username} is now a ${ROLE_LABEL[account.role].toLowerCase()}.` });
+      const email = applications.find((a) => a.id === id)?.email ?? "the applicant";
+      if (invited && !emailSent) {
+        toast({
+          title: "Approved, but the email didn’t send",
+          description: "Use “Resend set-up link” to try again.",
+          variant: "destructive",
+        });
+      } else if (invited) {
+        toast({ title: "Invite sent", description: `${email} has a link to set up their account.` });
+      } else if (account) {
+        toast({
+          title: "Access granted",
+          description: `${account.username} is now a ${ROLE_LABEL[account.role].toLowerCase()}.${emailSent ? " We’ve emailed them." : ""}`,
+        });
+      }
       setGrant(null);
     },
     onError: (error: Error) => {
       setGrant(null);
       onError(error);
     },
+  });
+
+  const resendInvite = useMutation({
+    mutationFn: async ({ id, role }: { id: number; role: GrantRole }) =>
+      (await apiRequest("POST", `/api/vendor-applications/${id}/resend-invite`, { role })).json(),
+    onSuccess: (_d, { id }) => {
+      queryClient.invalidateQueries({ queryKey: QUERY_KEY });
+      toast({ title: "New set-up link sent", description: applications.find((a) => a.id === id)?.email });
+    },
+    onError,
   });
 
   const counts = useMemo(() => {
@@ -252,9 +280,7 @@ export default function AdminApplications() {
                     ) : (
                       <>
                         <p className="text-[15px] font-semibold text-[#86827a]">No account yet</p>
-                        <p className="mt-1 max-w-[220px] text-[13px] text-[#86827a]">
-                          They need to register with this email before you can grant access.
-                        </p>
+                        <p className="mt-1 max-w-[230px] text-[13px] text-[#86827a]">{inviteNote(a)}</p>
                       </>
                     )}
                   </TableCell>
@@ -266,8 +292,9 @@ export default function AdminApplications() {
                   <TableCell className="px-5 py-4 text-right">
                     <RowActions
                       application={a}
-                      busy={setStatus.isPending || grantAccess.isPending}
+                      busy={setStatus.isPending || grantAccess.isPending || resendInvite.isPending}
                       onGrant={(role) => setGrant({ application: a, role })}
+                      onResend={(role) => resendInvite.mutate({ id: a.id, role })}
                       onStatus={(status) => setStatus.mutate({ id: a.id, status })}
                     />
                   </TableCell>
@@ -280,15 +307,26 @@ export default function AdminApplications() {
 
       <AlertDialog open={!!grant} onOpenChange={(open) => !open && !grantAccess.isPending && setGrant(null)}>
         <AlertDialogContent>
-          {grant && grant.application.account && (
+          {grant && (
             <>
               <AlertDialogHeader>
                 <AlertDialogTitle>Grant {ROLE_LABEL[grant.role].toLowerCase()} access?</AlertDialogTitle>
                 <AlertDialogDescription>
-                  {grant.application.account.username} ({grant.application.account.email}) changes from{" "}
-                  {ROLE_LABEL[grant.application.account.role].toLowerCase()} to {ROLE_LABEL[grant.role].toLowerCase()} and
-                  gets the {grant.role === "vendor" ? "vendor" : "organiser"} dashboard. The application is marked
-                  approved. You can change the role back in User Management.
+                  {grant.application.account ? (
+                    <>
+                      {grant.application.account.username} ({grant.application.account.email}) changes from{" "}
+                      {ROLE_LABEL[grant.application.account.role].toLowerCase()} to{" "}
+                      {ROLE_LABEL[grant.role].toLowerCase()} and gets the{" "}
+                      {grant.role === "vendor" ? "vendor" : "organiser"} dashboard. We’ll email them to say so. The
+                      application is marked approved. You can change the role back in User Management.
+                    </>
+                  ) : (
+                    <>
+                      No account uses {grant.application.email} yet. We’ll email them a link to set up a{" "}
+                      {ROLE_LABEL[grant.role].toLowerCase()} account; it works once, for 72 hours. The application is
+                      marked approved.
+                    </>
+                  )}
                 </AlertDialogDescription>
               </AlertDialogHeader>
               <AlertDialogFooter>
@@ -301,7 +339,11 @@ export default function AdminApplications() {
                     grantAccess.mutate({ id: grant.application.id, role: grant.role });
                   }}
                 >
-                  {grantAccess.isPending ? "Granting…" : `Grant ${ROLE_LABEL[grant.role].toLowerCase()} access`}
+                  {grantAccess.isPending
+                    ? "Granting…"
+                    : grant.application.account
+                      ? `Grant ${ROLE_LABEL[grant.role].toLowerCase()} access`
+                      : "Approve and send invite"}
                 </AlertDialogAction>
               </AlertDialogFooter>
             </>
@@ -316,15 +358,22 @@ function RowActions({
   application: a,
   busy,
   onGrant,
+  onResend,
   onStatus,
 }: {
   application: Application;
   busy: boolean;
   onGrant: (role: GrantRole) => void;
+  onResend: (role: GrantRole) => void;
   onStatus: (status: Exclude<Status, "approved">) => void;
 }) {
   const account = a.account;
-  const canGrant = (role: GrantRole) => !!account && account.role !== "admin" && !(a.status === "approved" && account.role === role);
+  // Without an account, granting sends an invite; once approved, use "Resend set-up link" instead.
+  const canGrant = (role: GrantRole) =>
+    account
+      ? account.role !== "admin" && !(a.status === "approved" && account.role === role)
+      : a.status !== "approved";
+  const awaitingSetUp = !account && a.status === "approved";
 
   return (
     <DropdownMenu>
@@ -340,13 +389,18 @@ function RowActions({
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-60">
-        <DropdownMenuLabel>{account ? "Grant access" : "Needs an account first"}</DropdownMenuLabel>
+        <DropdownMenuLabel>{account ? "Grant access" : "Approve and invite"}</DropdownMenuLabel>
         <DropdownMenuItem disabled={!canGrant("vendor")} onSelect={() => onGrant("vendor")}>
-          <Store className="h-4 w-4" /> Grant vendor access
+          <Store className="h-4 w-4" /> {account ? "Grant vendor access" : "Invite as vendor"}
         </DropdownMenuItem>
         <DropdownMenuItem disabled={!canGrant("organizer")} onSelect={() => onGrant("organizer")}>
-          <Building2 className="h-4 w-4" /> Grant organiser access
+          <Building2 className="h-4 w-4" /> {account ? "Grant organiser access" : "Invite as organiser"}
         </DropdownMenuItem>
+        {awaitingSetUp && (
+          <DropdownMenuItem onSelect={() => onResend(a.invite?.role ?? "vendor")}>
+            <Send className="h-4 w-4" /> Resend set-up link
+          </DropdownMenuItem>
+        )}
         <DropdownMenuSeparator />
         {a.status !== "contacted" && a.status !== "approved" && (
           <DropdownMenuItem onSelect={() => onStatus("contacted")}>
@@ -379,6 +433,17 @@ function SummaryCard({ title, value, detail, icon: Icon }: { title: string; valu
       <p className="mt-4 text-sm text-[#86827a]">{detail}</p>
     </article>
   );
+}
+
+/** What's happening with the set-up link for an applicant who has no account yet. */
+function inviteNote(a: Application) {
+  if (a.status !== "approved") return "Approving emails them a link to set up their account.";
+  const invite = a.invite;
+  if (!invite) return "Approved, but no set-up link was sent. Use “Resend set-up link”.";
+  if (new Date(invite.expiresAt) < new Date()) {
+    return `Set-up link expired ${formatDate(invite.expiresAt)}. Use “Resend set-up link”.`;
+  }
+  return `Set-up link sent ${formatDate(invite.createdAt)}, works until ${formatDate(invite.expiresAt)}.`;
 }
 
 function formatDate(value: string | null) {

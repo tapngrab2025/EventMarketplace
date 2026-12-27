@@ -5,7 +5,7 @@ import { Toaster } from "@/components/ui/toaster";
 import { AuthProvider } from "@/hooks/use-auth";
 import { ProtectedRoute } from "./lib/protected-route";
 import NotFound from "@/pages/not-found";
-import { ForgotPasswordPage, LoginPage, RegisterPage } from "@/pages/auth";
+import { ForgotPasswordPage, LoginPage, RegisterPage, ResetPasswordPage, SetUpAccountPage } from "@/pages/auth";
 import HomePage from "@/pages/home-page";
 import VendorDashboard from "@/pages/vendor-dashboard";
 import VendorEventNew from "./pages/vendor/events/new";
@@ -141,6 +141,20 @@ function Router() {
         () => (
           <DefaultLayout newsletter={false}>
             <ForgotPasswordPage />
+          </DefaultLayout>
+        )
+      } />
+      <Route path="/reset-password" component={
+        () => (
+          <DefaultLayout newsletter={false}>
+            <ResetPasswordPage />
+          </DefaultLayout>
+        )
+      } />
+      <Route path="/set-up-account" component={
+        () => (
+          <DefaultLayout newsletter={false}>
+            <SetUpAccountPage />
           </DefaultLayout>
         )
       } />

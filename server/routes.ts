@@ -1,4 +1,4 @@
-import type { Express } from "express";
+import type { Express, Request } from "express";
 import { createServer, type Server } from "http";
 import { setupAuth, requireAuth } from "./auth";
 import { storage, OrderValidationError } from "./storage";
@@ -12,10 +12,21 @@ import { exit } from "process";
 import fs from "fs";
 import path from "path";
 import { sendDispatchEmail } from "./dispatch-email";
+import { hourlyLimit } from "./rate-limit";
+import { registerAccountRoutes } from "./account-routes";
+import { createAccountToken, latestInvites } from "./account-tokens";
+import {
+  appUrl,
+  sendApplicationApprovedEmail,
+  sendApplicationReceivedEmail,
+  sendInviteEmail,
+  trySend,
+} from "./account-emails";
 
 export async function registerRoutes(app: Express): Promise<Server> {
 
   setupAuth(app);
+  registerAccountRoutes(app);
 
   // Customers who leave PayHere without paying or cancelling would otherwise hold stock forever.
   const releaseAbandonedPayments = async () => {
@@ -795,25 +806,6 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  /**
-   * Public forms (stall applications, contact messages) allow a few sends per connection
-   * per hour. Returns false once the limit is reached; call `record` after a successful send.
-   */
-  function hourlyLimit(max: number) {
-    const times = new Map<string, number[]>();
-    return {
-      allowed(ip: string) {
-        const hourAgo = Date.now() - 60 * 60 * 1000;
-        const recent = (times.get(ip) ?? []).filter((t) => t > hourAgo);
-        times.set(ip, recent);
-        return recent.length < max;
-      },
-      record(ip: string) {
-        times.set(ip, [...(times.get(ip) ?? []), Date.now()]);
-      },
-    };
-  }
-
   // "Apply for a stall" from the Sell with us page. Public, so it has a hidden honeypot
   // field and a small per-address limit to keep bots out.
   const applicationLimit = hourlyLimit(5);
@@ -853,6 +845,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       const application = await storage.createVendorApplication({ ...parsed.data, userId: req.user?.id ?? null });
       applicationLimit.record(ip);
+      // Don't hold up the response for the email; a failure is only logged.
+      void trySend("application received", () =>
+        sendApplicationReceivedEmail({ to: application.email, name: application.name, businessName: application.businessName }),
+      );
       res.status(201).json({ id: application.id });
     } catch (error) {
       console.error("Failed to save vendor application", error);
@@ -889,7 +885,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.get("/api/vendor-applications", async (req, res) => {
     if (!req.isAuthenticated() || req.user.role !== "admin") return res.sendStatus(403);
-    res.json(await storage.getVendorApplicationsForAdmin());
+    const applications = await storage.getVendorApplicationsForAdmin();
+    const invites = await latestInvites(applications.map((a) => a.id));
+    res.json(applications.map((a) => ({ ...a, invite: invites.get(a.id) ?? null })));
   });
 
   // Admin: mark an application contacted, declined or back to new. Approving happens by
@@ -920,9 +918,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       const account = await storage.findApplicantAccount(application);
       if (!account) {
-        return res.status(409).json({
-          message: `No account uses ${application.email} yet. Ask them to register with that email, then grant access.`,
-        });
+        // No account yet: approve and email a link to set one up with this role.
+        const updated = await storage.updateVendorApplication(id, { status: "approved" });
+        const emailSent = await sendApplicationInvite(req, application, role);
+        return res.json({ application: updated, account: null, invited: true, emailSent });
       }
       if (account.role === "admin") {
         return res.status(409).json({ message: "That account is an admin; its role wasn’t changed." });
@@ -931,13 +930,75 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const user = account.role === role ? account : await storage.updateUseRole(account.id, role);
       if (!user) return res.status(404).json({ message: "Account not found." });
       const updated = await storage.updateVendorApplication(id, { status: "approved", userId: user.id });
+      const emailSent = user.email
+        ? await trySend("application approved", () =>
+            sendApplicationApprovedEmail({
+              to: user.email!,
+              name: application.name,
+              role,
+              loginUrl: `${appUrl(req)}/login`,
+            }),
+          )
+        : false;
       res.json({
         application: updated,
         account: { id: user.id, username: user.username, email: user.email, role: user.role, status: user.status },
+        invited: false,
+        emailSent,
       });
     } catch (error) {
       console.error("Failed to grant access", error);
       res.status(500).json({ message: "Couldn’t grant access. Please try again." });
+    }
+  });
+
+  /** Emails a set-up link for an approved application; earlier links stop working. */
+  async function sendApplicationInvite(
+    req: Request,
+    application: { id: number; email: string; name: string; businessName: string },
+    role: "vendor" | "organizer",
+  ) {
+    const { token, expiresAt } = await createAccountToken({
+      purpose: "invite",
+      email: application.email,
+      applicationId: application.id,
+      role,
+    });
+    return trySend("invite", () =>
+      sendInviteEmail({
+        to: application.email,
+        name: application.name,
+        businessName: application.businessName,
+        role,
+        url: `${appUrl(req)}/set-up-account?token=${token}`,
+        expiresAt,
+      }),
+    );
+  }
+
+  // Admin: send a fresh set-up link, e.g. when the first one expired.
+  app.post("/api/vendor-applications/:id/resend-invite", async (req, res) => {
+    if (!req.isAuthenticated() || req.user.role !== "admin") return res.sendStatus(403);
+    const id = Number(req.params.id);
+    const role = req.body?.role;
+    if (!Number.isInteger(id) || !["vendor", "organizer"].includes(role)) {
+      return res.status(400).json({ message: "Choose vendor or organiser access." });
+    }
+    try {
+      const application = await storage.getVendorApplication(id);
+      if (!application) return res.status(404).json({ message: "Application not found." });
+      if (application.status !== "approved") {
+        return res.status(409).json({ message: "Grant access first; invites are for approved applications." });
+      }
+      if (await storage.findApplicantAccount(application)) {
+        return res.status(409).json({ message: "They already have an account, so no invite is needed." });
+      }
+      const emailSent = await sendApplicationInvite(req, application, role);
+      if (!emailSent) return res.status(502).json({ message: "The invite email couldn’t be sent. Please try again." });
+      res.json({ ok: true });
+    } catch (error) {
+      console.error("Failed to resend invite", error);
+      res.status(500).json({ message: "Couldn’t send the invite. Please try again." });
     }
   });
 

@@ -164,6 +164,12 @@ export class DatabaseStorage implements IStorage {
     return await db.select().from(users).where(ne(users.id, id));
   }
 
+  /** Sets a new (already hashed) password. */
+  async updateUserPassword(id: number, hashedPassword: string): Promise<User | undefined> {
+    const [updated] = await db.update(users).set({ password: hashedPassword }).where(eq(users.id, id)).returning();
+    return updated;
+  }
+
   async updateUseRole(
     id: number,
     role: "admin" | "organizer" | "vendor" | "customer",

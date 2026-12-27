@@ -94,11 +94,11 @@ const TOPICS: { title: string; icon: string; items: Faq[] }[] = [
         q: "I forgot my password",
         a: (
           <>
-            Password reset by email isn’t available yet. <Link href="/contact?topic=account">Contact us</Link> from the
-            email address on your account and we’ll help you get back in.
+            <Link href="/forgot-password">Request a reset link</Link> and follow the steps in the email. The link works
+            for one hour.
           </>
         ),
-        text: "Password reset by email isn’t available yet. Contact us from the email address on your account and we’ll help you get back in. reset login",
+        text: "Request a reset link and follow the steps in the email. The link works for one hour. reset login",
       },
       {
         q: "How do I delete my account?",

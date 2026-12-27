@@ -190,6 +190,24 @@ export const insertVendorApplicationSchema = z.object({
 export type VendorApplication = typeof vendorApplications.$inferSelect;
 export type InsertVendorApplication = z.infer<typeof insertVendorApplicationSchema>;
 
+/**
+ * One-time links sent by email: "invite" sets up an account for an approved stall
+ * application, "reset" sets a new password. Only a SHA-256 hash of the token is stored.
+ */
+export const accountTokens = pgTable("account_tokens", {
+  id: serial("id").primaryKey(),
+  tokenHash: text("token_hash").notNull().unique(),
+  purpose: text("purpose", { enum: ["invite", "reset"] }).notNull(),
+  email: text("email").notNull(),
+  userId: integer("user_id").references(() => users.id),
+  applicationId: integer("application_id").references(() => vendorApplications.id),
+  role: text("role", { enum: ["vendor", "organizer"] }),
+  expiresAt: timestamp("expires_at").notNull(),
+  usedAt: timestamp("used_at"),
+  createdAt: timestamp("created_at").defaultNow(),
+});
+export type AccountToken = typeof accountTokens.$inferSelect;
+
 /** Messages from the Contact page. */
 export const contactTopics = ["order", "refund", "account", "vendor", "event", "other"] as const;
 export const contactMessages = pgTable("contact_messages", {
